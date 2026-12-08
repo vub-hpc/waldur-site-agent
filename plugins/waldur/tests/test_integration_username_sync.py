@@ -1,7 +1,7 @@
 """Integration tests for username sync and identity manager event routing.
 
 Uses the same Waldur instance as both Waldur A (source) and Waldur B (target).
-Both offerings use Marketplace.Slurm to support STOMP event subscriptions.
+Both offerings use Marketplace.SiteAgent to support STOMP event subscriptions.
 
 Three dedicated users are created (no staff token in data paths):
   - user_a: Offering manager on offering A (source side)
@@ -35,13 +35,10 @@ import os
 import threading
 import time
 import uuid as uuid_mod
-from dataclasses import dataclass, field
-from typing import Optional
+from dataclasses import dataclass
 from urllib.parse import urlparse
-from uuid import UUID
 
 import pytest
-
 from waldur_site_agent.common.structures import Offering
 from waldur_site_agent.event_processing.event_subscription_manager import (
     WALDUR_LISTENER_NAME,
@@ -54,6 +51,7 @@ from waldur_site_agent.event_processing.listener import (
 from waldur_site_agent.event_processing.utils import (
     stop_stomp_consumers,
 )
+
 from waldur_site_agent_waldur.backend import WaldurBackend
 
 from .integration_helpers import AutoApproveWaldurClient, WaldurTestSetup
@@ -105,7 +103,7 @@ class UserInfo:
     url: str
     username: str
     email: str
-    token: Optional[str] = None
+    token: str | None = None
 
 
 @dataclass
@@ -549,8 +547,9 @@ def _grant_publisher_vhost_access(vhost_name):
     for the subscription owner. The publisher user (settings.RABBITMQ["USER"])
     needs write permissions on this vhost to deliver events.
     """
-    import httpx as httpx_lib  # noqa: PLC0415
     from urllib.parse import quote  # noqa: PLC0415
+
+    import httpx as httpx_lib  # noqa: PLC0415
 
     try:
         resp = httpx_lib.put(
@@ -733,7 +732,7 @@ def env(request):
     """Create test entities and dedicated users on the Waldur instance.
 
     Creates:
-      - Two customers (A, B), two offerings (both Marketplace.Slurm), one project
+      - Two customers (A, B), two offerings (both Marketplace.SiteAgent), one project
       - A third non-SP customer (C) for user_b
       - user_a: offering manager on offering A (source side token)
       - user_b: customer C owner (non-SP, separate from offering B's SP)
@@ -742,7 +741,7 @@ def env(request):
       - subject_user: regular user with active_isds, offering users on both sides
     """
     test_setup = WaldurTestSetup(WALDUR_API_URL, WALDUR_API_TOKEN)
-    result = test_setup.setup_passthrough(target_offering_type="Marketplace.Slurm")
+    result = test_setup.setup_passthrough(target_offering_type="Marketplace.SiteAgent")
     staff = test_setup.client
     run_id = test_setup._run_id
 
@@ -1148,13 +1147,13 @@ class TestIdentityManagerEventRouting:
         if not env.user_a.token or not env.user_b.token:
             pytest.skip("Missing tokens")
 
+        from waldur_api_client.models import (  # noqa: PLC0415
+            ObservableObjectTypeEnum,
+        )
         from waldur_site_agent.common.agent_identity_management import (  # noqa: PLC0415
             AgentIdentityManager,
         )
         from waldur_site_agent.common.utils import get_client  # noqa: PLC0415
-        from waldur_api_client.models import (  # noqa: PLC0415
-            ObservableObjectTypeEnum,
-        )
 
         # --- user_a subscription (offering manager on offering B) ---
         _add_offering_role(

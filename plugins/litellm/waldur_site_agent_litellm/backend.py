@@ -19,7 +19,6 @@ import re
 import threading
 import time
 from collections.abc import Iterator
-from typing import Optional
 
 from waldur_api_client.client import AuthenticatedClient
 from waldur_api_client.models.resource import Resource as WaldurResource
@@ -30,16 +29,23 @@ from waldur_site_agent.backend.structures import BackendResourceInfo
 from waldur_site_agent.common import WALDUR_SITE_AGENT_MEMBERSHIP_SYNC_PERIOD_MINUTES
 from waldur_site_agent.common.spending_limits import resource_spending_limits
 
-from . import ownership
+from . import chat_accounts, ownership
 from .client import (
+    LEGACY_MEMBER_ROLE,
+    MEMBER_ROLE,
+    META_CHAT_ACCOUNT,
+    META_CHAT_CREATED,
+    META_CREATED,
     META_KEY,
+    META_OWNERSHIP,
+    META_RESOURCE,
     META_USERNAME,
     LiteLLMBackendError,
     LiteLLMClient,
     LiteLLMEnterpriseFeatureError,
 )
 from .openwebui import ROLE_ACTIVE, ROLE_DISABLED, OpenWebUIClient, OpenWebUIError
-from .reporting import chat_spend_by_user
+from .reporting import chat_spend_by_user, shared_keys_setting, warn_unset_shared_keys
 from .usage_client import LiteLLMUsageClient
 
 logger = logging.getLogger(__name__)
@@ -107,12 +113,17 @@ _BUDGET_NAMES = (*_LIMIT_FIELDS, *_SPEND_LIMITS.values())
 # rather than dropping it, so a failed read never loosens the cap.
 # ``waldur_holder_chat_spend_windows``: the same for the day and week windows,
 # ``{period: spend}``.
+# ``waldur_carried_spend_windows``: the slot's spend in its day and week windows when a
+# delete-and-mint rotation minted this key, ``{period: {"since": YYYY-MM-DD, "spend":
+# x}}``. The proxy counts a window per key hash, so the new key's windows start at 0;
+# every budget written while the window is still the one ``since`` names is net of this.
 META_KEY_PAUSED = "waldur_key_paused"
 META_KEY_LIMITS = "waldur_key_limits"
 META_RESOURCE_LIMITS = "waldur_resource_limits"
 META_KEY_MODELS = "waldur_key_models"
 META_HOLDER_CHAT = "waldur_holder_chat_spend"
 META_HOLDER_CHAT_WINDOWS = "waldur_holder_chat_spend_windows"
+META_CARRIED_WINDOWS = "waldur_carried_spend_windows"
 
 # Held across each read-modify-write of a key's metadata. ``/key/update`` replaces
 # ``metadata`` whole, and in event mode the hourly status pass rewrites budgets on the
@@ -144,13 +155,20 @@ _USER_CACHE_TTL = WALDUR_SITE_AGENT_MEMBERSHIP_SYNC_PERIOD_MINUTES * 60 * 0.5
 # ``sso``: Open WebUI is fronted by an identity provider (the same one as Waldur), so
 # an account materializes on first login with the address the IdP asserts. The agent
 # creates nothing -- there is no password to mint, transport or store -- and only ever
-# revokes. This is the target state and the default.
+# revokes. This is the target state and the default. Any ``user``/``pending`` account
+# under the member's address is taken to be theirs and recorded as such: accounts from
+# LDAP or trusted-header sign-in carry no mark of their origin, so there is nothing
+# finer to go on. Requires ``ENABLE_SIGNUP=False``, so that only the IdP makes accounts.
 #
-# ``managed_password``: the agent creates the account itself with an operator-supplied
-# temporary password, mirroring what an admin does by hand today. It exists because
-# that is where most deployments start, not because it is good: Waldur has no encrypted
-# channel to hand a password to an end user, so the same initial secret is used for
-# every account and the person is expected to change it on first login.
+# ``managed_password``: the agent creates the account itself, mirroring what an admin
+# does by hand today. It exists because that is where most deployments start, not
+# because it is good: Waldur has no channel to hand a password to an end user. So the
+# operator sets a ``password_secret`` and each account gets a password derived from it
+# and the address (``chat_accounts.derived_password``), which the operator hands out.
+# The old shared ``initial_password`` is not used: every member was told it, so a
+# password derived from it would be one any member could compute. Requires
+# ``ENABLE_SIGNUP=False``: the agent never adopts a self-registered account, but with
+# signup on, one can take the address first.
 PROVISIONING_SSO = "sso"
 PROVISIONING_MANAGED_PASSWORD = "managed_password"  # noqa: S105 - a mode name, not a secret
 
@@ -167,6 +185,12 @@ PROVISIONING_MANAGED_PASSWORD = "managed_password"  # noqa: S105 - a mode name, 
 BACKEND_ID_SOURCE_SLUG = "slug"
 BACKEND_ID_SOURCE_UUID = "uuid"
 _BACKEND_ID_SOURCES = (BACKEND_ID_SOURCE_SLUG, BACKEND_ID_SOURCE_UUID)
+
+
+# What ``_ensure_litellm_user`` did with the address's record, when it did not refuse it.
+CLAIM_CREATED = "created"  # made the record
+CLAIM_OPENED = "opened"  # opened this resource's period on a record that existed
+CLAIM_HELD = "held"  # the resource already held it open
 
 
 class LiteLLMBackend(backends.BaseBackend):
@@ -243,7 +267,7 @@ class LiteLLMBackend(backends.BaseBackend):
         # read in ``_provision`` are parked here for it. Same process, same order, a
         # few calls apart; anything that misses this window is repaired by
         # ``sync_resource_limits`` on the next cycle.
-        self._pending_limits: Optional[tuple[str, dict]] = None
+        self._pending_limits: tuple[str, dict] | None = None
 
         # Resources this instance last paused or downscaled, until it restores them.
         # The proxy has no object for a resource, so a resource with no keys has
@@ -269,18 +293,31 @@ class LiteLLMBackend(backends.BaseBackend):
         self.account_provisioning = str(
             self.openwebui_settings.get("account_provisioning") or PROVISIONING_SSO
         )
-        self.initial_password = self.openwebui_settings.get("initial_password")
+        self.password_secret = self.openwebui_settings.get("password_secret")
         if (
             self.openwebui_client
             and self.account_provisioning == PROVISIONING_MANAGED_PASSWORD
-            and not self.initial_password
+            and not self.password_secret
         ):
+            # ``initial_password`` is not accepted in its place, on purpose: it was the
+            # password every member was told, and the derivation is public, so keying it
+            # with that value would let any member compute everyone's password.
             msg = (
                 "Open WebUI account_provisioning is 'managed_password' but no "
-                "'initial_password' is set; the agent has no other way to give the "
-                "person a credential they can sign in with"
+                "'password_secret' is set. Set it to a new random value that has never "
+                "been shown to anyone -- not the old 'initial_password', which every "
+                "member was told and which is no longer used"
             )
             raise BackendError(msg)
+        # Accounts created before this cutoff are adopted as the plugin's own: those it
+        # made before it recorded which ones it made. See ``chat_accounts``.
+        try:
+            self.bind_accounts_created_before = chat_accounts.parse_cutoff(
+                self.openwebui_settings.get("bind_accounts_created_before")
+            )
+        except ValueError as exc:
+            msg = f"Open WebUI bind_accounts_created_before is not an ISO date: {exc}"
+            raise BackendError(msg) from exc
         # Whether losing access demotes the account or deletes it. Demotion is the
         # default: it ends access just as completely (Open WebUI refuses a 'pending'
         # account) while keeping the person's chat history, so re-adding them later
@@ -307,13 +344,19 @@ class LiteLLMBackend(backends.BaseBackend):
             LiteLLMUsageClient(backend_settings) if self.openwebui_client is not None else None
         )
         # ``(fetched at, (start, end), {email: spend})``, cached like the user listing.
-        self._chat_spend_cache: Optional[tuple[float, tuple, dict]] = None
+        self._chat_spend_cache: tuple[float, tuple, dict] | None = None
+        # The keys whose per-person rows are chat (``reporting.shared_keys_setting``).
+        self.shared_keys = shared_keys_setting(self.openwebui_settings)
+        warn_unset_shared_keys(self.openwebui_settings)
+        # Reads a slot's window spend for a delete-and-mint rotation; built on first use,
+        # since an API-only offering has no ``usage_client``.
+        self._window_usage_client: LiteLLMUsageClient | None = None
 
         # ``/user/list`` results, cached for part of a pass -- see _USER_CACHE_TTL.
-        self._users_cache: Optional[tuple[float, dict]] = None
+        self._users_cache: tuple[float, dict] | None = None
         # ``{model: group id}`` of the chat model groups, and the ids of every group
         # under the plugin's prefix, retired models' included; cached like the users.
-        self._model_groups_cache: Optional[tuple[float, dict, frozenset]] = None
+        self._model_groups_cache: tuple[float, dict, frozenset] | None = None
 
     # --- health / introspection -------------------------------------------------
 
@@ -347,6 +390,21 @@ class LiteLLMBackend(backends.BaseBackend):
                 self.account_provisioning,
                 "delete" if self.remove_chat_accounts else "disable",
                 self.openwebui_client.ping(),
+            )
+            if self.account_provisioning != PROVISIONING_MANAGED_PASSWORD:
+                adopted = "any account under a member's address (sso)"
+            elif self.bind_accounts_created_before is not None:
+                adopted = "Waldur- or IdP-created, or created before " + (
+                    datetime.datetime.fromtimestamp(
+                        self.bind_accounts_created_before, tz=datetime.timezone.utc
+                    ).isoformat()
+                )
+            else:
+                adopted = "only accounts Waldur or the identity provider created"
+            logger.info("Chat accounts adopted: %s", adopted)
+            logger.info(
+                "Open WebUI shared keys: %s",
+                sorted(self.shared_keys) if self.shared_keys is not None else "unset",
             )
         return self.ping(raise_exception=False)
 
@@ -385,7 +443,7 @@ class LiteLLMBackend(backends.BaseBackend):
         return found
 
     @staticmethod
-    def _token(record: dict) -> Optional[str]:
+    def _token(record: dict) -> str | None:
         """Return the sha256 handle LiteLLM addresses a key by."""
         return record.get("token") or record.get("token_id")
 
@@ -431,7 +489,7 @@ class LiteLLMBackend(backends.BaseBackend):
         return bool(cls._key_metadata(record).get(META_KEY_PAUSED))
 
     def _mapped_limits(
-        self, limits: Optional[dict], spending_limits: Optional[dict] = None
+        self, limits: dict | None, spending_limits: dict | None = None
     ) -> dict:
         """The limits the proxy has a field for, by Waldur component name (``_BUDGET_NAMES``).
 
@@ -455,7 +513,7 @@ class LiteLLMBackend(backends.BaseBackend):
                     mapped[name] = amount if name not in mapped else min(mapped[name], amount)
         return mapped
 
-    def _key_own_limits(self, limits: Optional[dict], spending_limits: Optional[dict]) -> dict:
+    def _key_own_limits(self, limits: dict | None, spending_limits: dict | None) -> dict:
         """A key's own limits from its command: per period where Waldur sends them.
 
         A Waldur with per-period key limits sends them as ``spending_limits`` and the
@@ -472,7 +530,7 @@ class LiteLLMBackend(backends.BaseBackend):
         return self._mapped_limits(monthly, spending_limits)
 
     def _resource_budget_limits(
-        self, records: dict, limits: Optional[dict], spending_limits: Optional[dict]
+        self, records: dict, limits: dict | None, spending_limits: dict | None
     ) -> dict:
         """The resource's limits for its keys, keeping its spending limits when not given.
 
@@ -513,7 +571,7 @@ class LiteLLMBackend(backends.BaseBackend):
     # --- provisioning -----------------------------------------------------------
 
     def _pre_create_resource(
-        self, waldur_resource: WaldurResource, user_context: Optional[dict] = None
+        self, waldur_resource: WaldurResource, user_context: dict | None = None
     ) -> None:
         del waldur_resource, user_context  # no prerequisite setup
 
@@ -557,7 +615,7 @@ class LiteLLMBackend(backends.BaseBackend):
         self,
         waldur_resource: WaldurResource,
         resource_backend_id: str,
-        user_context: Optional[dict] = None,
+        user_context: dict | None = None,
     ) -> BackendResourceInfo:
         """Register the resource under the agent-supplied backend id.
 
@@ -585,40 +643,79 @@ class LiteLLMBackend(backends.BaseBackend):
         return self._provision(backend_id, waldur_resource)
 
     def create_resource(
-        self, waldur_resource: WaldurResource, user_context: Optional[dict] = None
+        self, waldur_resource: WaldurResource, user_context: dict | None = None
     ) -> BackendResourceInfo:
         """Register the resource with backend_id = resource UUID (direct calls/tests)."""
         del user_context
         return self._provision(self._client_id(waldur_resource), waldur_resource)
 
-    def _pull_backend_resource(self, resource_backend_id: str) -> Optional[BackendResourceInfo]:
+    def pull_resource(self, waldur_resource: WaldurResource) -> BackendResourceInfo | None:
+        """Report a resource whose keys are managed one by one as existing, keys or not.
+
+        On such an offering a resource starts with no keys and a manager can delete
+        every one of them, so the keys say nothing about whether it exists. Reading
+        "no keys" as "missing" drops it from the membership sync: its members get no
+        LiteLLM user or chat account, departed members keep theirs, and its limits
+        are not mirrored.
+
+        The key-based answer stays for every other offering, where ``None`` is what
+        makes the order processor re-provision a restored resource's keys. Here a
+        re-provision mints none (``_provision_resource_api_keys``) and
+        ``create_resource_with_id`` only registers, so "existing" loses nothing.
+        An ERRED or TERMINATING resource keeps it too; see ``exists_without_keys``.
+        """
+        # Imported here: the core module imports the backend package at load time.
+        from waldur_site_agent.common.resource_api_keys import (  # noqa: PLC0415
+            exists_without_keys,
+        )
+
+        if not exists_without_keys(waldur_resource):
+            return super().pull_resource(waldur_resource)
+        backend_id = waldur_resource.backend_id
+        try:
+            return self._resource_info(backend_id)
+        except Exception:
+            if self.strict_pull_requested():
+                raise
+            logger.exception("Error while pulling resource [%s]", backend_id)
+            return None
+
+    def _pull_backend_resource(self, resource_backend_id: str) -> BackendResourceInfo | None:
         """Report the resource as existing when it owns at least one key.
 
         The order processor calls ``pull_resource`` before (re)creating a resource that
         already carries a ``backend_id``. Without this the base goes through
         ``UnknownClient`` (always ``None``) and the processor re-provisions a resource
-        that is already there.
+        that is already there. An offering that manages keys one by one does not get
+        here; see ``pull_resource``.
         """
         if self._resource_keys(resource_backend_id):
-            try:
-                # The membership processor diffs this against the project team to work
-                # out who to add and who has gone stale.
-                users = self.list_resource_users(resource_backend_id)
-            except BackendError:
-                # Existence is decided by the keys alone, so a failed ``/user/list``
-                # must not read as "resource missing": ``pull_resource`` swallows the
-                # error and the order processor answers ``None`` by re-creating a live
-                # resource, minting a second full set of keys for it. An empty member
-                # list only makes the next membership pass re-add the members, which
-                # is idempotent.
-                logger.exception(
-                    "Unable to list the users of resource %s; reporting it as existing "
-                    "with no members rather than as missing",
-                    resource_backend_id,
-                )
-                users = []
-            return BackendResourceInfo(backend_id=resource_backend_id, users=users)
+            return self._resource_info(resource_backend_id)
         return None
+
+    def _resource_info(self, resource_backend_id: str) -> BackendResourceInfo:
+        """The resource with its members, for a resource already known to exist."""
+        try:
+            # The membership processor diffs this against the project team to work
+            # out who to add and who has gone stale.
+            users = self.list_resource_users(resource_backend_id)
+        except BackendError:
+            if self.strict_pull_requested():
+                # The teardown reads an empty member list as "no association here"
+                # and releases the account; it has to see the failure instead.
+                raise
+            # Existence is decided before this, so a failed ``/user/list`` must not
+            # read as "resource missing": ``pull_resource`` swallows the error and the
+            # order processor answers ``None`` by re-creating a live resource, minting
+            # a second full set of keys for it. An empty member list only makes the
+            # next membership pass re-add the members, which is idempotent.
+            logger.exception(
+                "Unable to list the users of resource %s; reporting it as existing "
+                "with no members rather than as missing",
+                resource_backend_id,
+            )
+            users = []
+        return BackendResourceInfo(backend_id=resource_backend_id, users=users)
 
     def recreate_missing_resource(self, waldur_resource: WaldurResource) -> bool:
         """No automatic recreation.
@@ -851,8 +948,8 @@ class LiteLLMBackend(backends.BaseBackend):
     def _waldur_or_stamped_limits(
         self,
         records: dict,
-        resource_limits: Optional[dict],
-        resource_spending_limits: Optional[dict] = None,
+        resource_limits: dict | None,
+        resource_spending_limits: dict | None = None,
     ) -> dict:
         """The resource's limits for a key being minted or rotated.
 
@@ -909,7 +1006,11 @@ class LiteLLMBackend(backends.BaseBackend):
         return combined
 
     def _key_fields(
-        self, own_limits: dict, resource_limits: dict, chat_spend: dict
+        self,
+        own_limits: dict,
+        resource_limits: dict,
+        chat_spend: dict,
+        carried: dict | None = None,
     ) -> tuple[dict, dict]:
         """The key's backstop fields with its holder's chat taken off, and the amounts taken.
 
@@ -922,6 +1023,10 @@ class LiteLLMBackend(backends.BaseBackend):
         Each window is netted the same way, of the chat in its own period:
         ``chat_spend`` is ``{period: spend}`` for ``month`` and the ``BUDGET_WINDOWS``.
         The amounts taken come back the same way, the periods with none left out.
+
+        ``carried`` is the spend a rotation carried into the key's windows
+        (``_carried_windows``), ``{period: spend}``: taken off too, but not returned as
+        chat.
         """
         fields = self._backstop_fields(self._tighter_limits(own_limits, resource_limits))
         taken: dict = {}
@@ -936,7 +1041,87 @@ class LiteLLMBackend(backends.BaseBackend):
             if spend:
                 window["max_budget"] = max(0.0, round(window["max_budget"] - spend, 6))
                 taken[period] = spend
+            spent_before = (carried or {}).get(period)
+            if spent_before:
+                window["max_budget"] = max(0.0, round(window["max_budget"] - spent_before, 6))
         return fields, taken
+
+    @classmethod
+    def _carried_windows(cls, metadata: dict) -> dict:
+        """``{period: spend}`` a rotation carried into the key's windows, still current.
+
+        An entry whose window has since reset is ignored: the new window starts at 0.
+        """
+        carried = metadata.get(META_CARRIED_WINDOWS)
+        if not isinstance(carried, dict):
+            return {}
+        starts = cls._chat_period_starts()
+        current: dict = {}
+        for period, entry in carried.items():
+            if period not in BUDGET_WINDOWS or not isinstance(entry, dict):
+                continue
+            if entry.get("since") != starts[period]:
+                continue
+            try:
+                spend = float(entry.get("spend") or 0.0)
+            except (TypeError, ValueError):
+                continue
+            if spend > 0:
+                current[period] = spend
+        return current
+
+    def _slot_window_spend(self, alias: str, starts: dict) -> dict | None:
+        """``{period: spend}`` of the slot's API usage in its current day and week windows.
+
+        Read per alias, which every key of the slot shares and the proxy keeps for a
+        deleted key, so it covers the keys earlier rotations deleted too. ``None`` when
+        the spend API cannot be read.
+        """
+        client = self.usage_client
+        if client is None:
+            if self._window_usage_client is None:
+                self._window_usage_client = LiteLLMUsageClient(self.backend_settings)
+            client = self._window_usage_client
+        periods = {period: starts[period] for period in BUDGET_WINDOWS}
+        try:
+            rows = client.get_usage_rows(min(periods.values()), starts["day"])
+        except BackendError:
+            logger.exception("Unable to read the window spend of key %s", alias)
+            return None
+        spend: dict = {}
+        for row in rows:
+            if row.get("key_alias") != alias:
+                continue
+            day = str(row.get("date") or "")
+            for period, start in periods.items():
+                if day >= start:
+                    spend[period] = round(spend.get(period, 0.0) + row["token_cost"], 6)
+        return {period: amount for period, amount in spend.items() if amount}
+
+    @staticmethod
+    def _month_spend(record: dict) -> float | None:
+        """The key's spend this month, to carry into its replacement; ``None`` if none.
+
+        Only while the key's budget period is current: on the 1st, before the proxy's
+        reset job has run, ``spend`` is still last month's, and the replacement would
+        carry it through the whole new month.
+        """
+        try:
+            spend = float(record.get("spend") or 0.0)
+        except (TypeError, ValueError):
+            return None
+        reset_at = record.get("budget_reset_at")
+        if spend <= 0 or not reset_at:
+            return None
+        try:
+            moment = datetime.datetime.fromisoformat(str(reset_at).replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=datetime.timezone.utc)
+        if moment <= datetime.datetime.now(tz=datetime.timezone.utc):
+            return None
+        return spend
 
     @staticmethod
     def _recorded_chat(metadata: dict) -> dict:
@@ -957,7 +1142,7 @@ class LiteLLMBackend(backends.BaseBackend):
         return recorded
 
     @classmethod
-    def _chat_deduction(cls, alias: str, chat_spend: Optional[dict], metadata: dict) -> dict:
+    def _chat_deduction(cls, alias: str, chat_spend: dict | None, metadata: dict) -> dict:
         """What to take off the key's budgets: its holder's chat, or the last amounts taken.
 
         ``chat_spend`` is ``None`` when it could not be read. Falling back to no deduction
@@ -982,7 +1167,7 @@ class LiteLLMBackend(backends.BaseBackend):
         else:
             metadata.pop(META_HOLDER_CHAT_WINDOWS, None)
 
-    def _holder_chat_spend(self, resource_backend_id: str) -> Optional[dict]:
+    def _holder_chat_spend(self, resource_backend_id: str) -> dict | None:
         """``{alias: {period: spend}}``: each key's holder's chat, ``None`` if unreadable.
 
         Per period: the month, and the day and week the key's windows cover. The holder
@@ -1056,11 +1241,13 @@ class LiteLLMBackend(backends.BaseBackend):
         cached = self._chat_spend_cache
         if cached is not None and cached[1] == period and now - cached[0] < _USER_CACHE_TTL:
             return cached[2]
-        spend = chat_spend_by_user(self.usage_client.get_user_usage_rows(*period))
+        spend = chat_spend_by_user(
+            self.usage_client.get_user_usage_rows(*period), self.shared_keys
+        )
         self._chat_spend_cache = (now, period, spend)
         return spend
 
-    def _key_models(self, allowed_models: Optional[list]) -> list:
+    def _key_models(self, allowed_models: list | None) -> list:
         """The ``models`` to write on a key for the list Waldur sent.
 
         The proxy reads an empty ``models`` as every model, so the empty list Waldur
@@ -1096,13 +1283,13 @@ class LiteLLMBackend(backends.BaseBackend):
         return names
 
     @staticmethod
-    def _models_stamp(allowed_models: Optional[list]) -> list:
+    def _models_stamp(allowed_models: list | None) -> list:
         """The key's model list as Waldur sent it, for ``META_KEY_MODELS``."""
         if allowed_models is None:
             return [ALL_MODELS]
         return [str(model) for model in allowed_models]
 
-    def _reconciled_models(self, record: dict) -> Optional[list]:
+    def _reconciled_models(self, record: dict) -> list | None:
         """The ``models`` a key should carry now, or None when it already does.
 
         A key's list was resolved against the offering's ``models`` when it was last
@@ -1148,18 +1335,23 @@ class LiteLLMBackend(backends.BaseBackend):
         alias: str,
         *,
         blocked: bool,
-        limits: Optional[dict] = None,
-        models: Optional[list] = None,
-        metadata: Optional[dict] = None,
+        limits: dict | None = None,
+        models: list | None = None,
+        metadata: dict | None = None,
+        spend: float | None = None,
     ) -> dict:
         """Mint one key with a model allowlist and the rate backstops applied.
 
         The resource's own limits win over the offering-wide defaults: a key minted
         without them would carry no ``max_budget`` at all until the resource's limits
         were next edited, which is exactly the burst the backstop exists to stop.
-        ``models`` defaults to the offering's allowlist.
+        ``models`` defaults to the offering's allowlist. ``spend`` is what a rotation
+        carries over from the key it replaces (``_month_spend``).
         """
         fields = self._backstop_fields(limits or {})
+        # Only a rotation carries spend over; a fresh key starts at the proxy's 0. A key
+        # with no month budget has no reset either, so its spend would never go back.
+        extra = {"spend": spend} if spend and fields["max_budget"] is not None else {}
         return self.litellm_client.generate_key(
             alias,
             models=self.models if models is None else models,
@@ -1170,18 +1362,19 @@ class LiteLLMBackend(backends.BaseBackend):
             tpm_limit=fields["tpm_limit"],
             rpm_limit=fields["rpm_limit"],
             metadata=metadata,
+            **extra,
         )
 
     def rotate_resource_key(
         self,
         client_id: str,
         resource_backend_id: str,
-        known_client_ids: Optional[list] = None,
-        limits: Optional[dict] = None,
-        allowed_models: Optional[list] = None,
-        resource_limits: Optional[dict] = None,
-        spending_limits: Optional[dict] = None,
-        resource_spending_limits: Optional[dict] = None,
+        known_client_ids: list | None = None,
+        limits: dict | None = None,
+        allowed_models: list | None = None,
+        resource_limits: dict | None = None,
+        spending_limits: dict | None = None,
+        resource_spending_limits: dict | None = None,
     ) -> str:
         """Replace one key's material, keeping its alias, and return the new plaintext.
 
@@ -1238,7 +1431,7 @@ class LiteLLMBackend(backends.BaseBackend):
         # look unpaused and get a live replacement.
         blocked = self._resource_is_paused(resource_backend_id, records)
         self_paused = self._is_self_paused(record)
-        key_limits: Optional[dict] = None
+        key_limits: dict | None = None
         if has_settings:
             own_limits = self._key_own_limits(limits, spending_limits)
             key_resource_limits = self._waldur_or_stamped_limits(
@@ -1255,6 +1448,7 @@ class LiteLLMBackend(backends.BaseBackend):
                     own_limits,
                     key_resource_limits,
                     self._chat_deduction(client_id, chat_spend, metadata),
+                    self._carried_windows(metadata),
                 )
                 metadata[META_KEY_LIMITS] = own_limits
                 metadata[META_RESOURCE_LIMITS] = key_resource_limits
@@ -1315,6 +1509,9 @@ class LiteLLMBackend(backends.BaseBackend):
             key_limits = self._limits_from_records({client_id: record})
             kept = record.get("models")
             models = list(kept) if isinstance(kept, list) else None
+        # The new key's spend and windows start at 0 on the proxy: without these, a
+        # holder who spent the key's budget could rotate it and spend it again.
+        key_limits = self._carry_window_spend(client_id, key_limits or {}, metadata)
         self.litellm_client.delete_keys([token])
         new_key = self._mint(
             client_id,
@@ -1322,12 +1519,51 @@ class LiteLLMBackend(backends.BaseBackend):
             limits=key_limits,
             models=models,
             metadata=metadata,
+            spend=self._month_spend(record),
         )["key"]
         logger.info("Rotated LiteLLM key %s by delete-and-mint (blocked=%s)", client_id, blocked)
         return new_key
 
+    def _carry_window_spend(self, alias: str, limits: dict, metadata: dict) -> dict:
+        """``limits`` with the slot's window spend so far taken off its day and week caps.
+
+        The proxy counts a window per key hash and drops a ``spend`` sent with one, so a
+        replacement minted with the full caps could spend each window again. ``limits``
+        are already net of what an earlier rotation carried (``_carried_windows``), so
+        only the spend since is taken off. The total is noted in ``metadata`` for later
+        budget writes. Spend that cannot be read takes nothing off and keeps the note.
+        """
+        windows = {
+            period: _SPEND_LIMITS[period]
+            for period in BUDGET_WINDOWS
+            if limits.get(_SPEND_LIMITS[period]) is not None
+        }
+        if not windows:
+            metadata.pop(META_CARRIED_WINDOWS, None)
+            return limits
+        starts = self._chat_period_starts()
+        spent = self._slot_window_spend(alias, starts)
+        if spent is None:
+            return limits
+        already = self._carried_windows(metadata)
+        carried: dict = {}
+        limits = dict(limits)
+        for period, name in windows.items():
+            # Never below what was carried before: a read that lost a deleted key's rows
+            # would otherwise hand that spend back at the next budget write.
+            total = max(spent.get(period, 0.0), already.get(period, 0.0))
+            since_last = max(0.0, total - already.get(period, 0.0))
+            limits[name] = max(0.0, round(limits[name] - since_last, 6))
+            if total:
+                carried[period] = {"since": starts[period], "spend": total}
+        if carried:
+            metadata[META_CARRIED_WINDOWS] = carried
+        else:
+            metadata.pop(META_CARRIED_WINDOWS, None)
+        return limits
+
     def _follow_key_chat(
-        self, resource_backend_id: str, client_id: str, models: Optional[list]
+        self, resource_backend_id: str, client_id: str, models: list | None
     ) -> None:
         """Bring the chat of the key's holders in line with its models, or close it.
 
@@ -1349,10 +1585,10 @@ class LiteLLMBackend(backends.BaseBackend):
         client_id: str,
         resource_backend_id: str,
         records: dict,
-        limits: Optional[dict],
-        allowed_models: Optional[list],
+        limits: dict | None,
+        allowed_models: list | None,
         resource_limits: dict,
-        spending_limits: Optional[dict] = None,
+        spending_limits: dict | None = None,
     ) -> str:
         """Mint a slot the proxy lost back, as restricted as the key Waldur shows.
 
@@ -1444,11 +1680,11 @@ class LiteLLMBackend(backends.BaseBackend):
         self,
         resource_backend_id: str,
         reserved_client_ids: list,
-        limits: Optional[dict] = None,
-        allowed_models: Optional[list] = None,
-        resource_limits: Optional[dict] = None,
-        spending_limits: Optional[dict] = None,
-        resource_spending_limits: Optional[dict] = None,
+        limits: dict | None = None,
+        allowed_models: list | None = None,
+        resource_limits: dict | None = None,
+        spending_limits: dict | None = None,
+        resource_spending_limits: dict | None = None,
     ) -> dict:
         """Add one key to the resource, as its next free ``<backend_id>-<n>`` slot.
 
@@ -1523,9 +1759,9 @@ class LiteLLMBackend(backends.BaseBackend):
         self,
         client_id: str,
         resource_backend_id: str,
-        limits: Optional[dict] = None,
-        allowed_models: Optional[list] = None,
-        spending_limits: Optional[dict] = None,
+        limits: dict | None = None,
+        allowed_models: list | None = None,
+        spending_limits: dict | None = None,
     ) -> None:
         """Lift a key's own pause and apply its settings; a paused resource still holds it."""
         self._configure_key(
@@ -1537,9 +1773,9 @@ class LiteLLMBackend(backends.BaseBackend):
         self,
         client_id: str,
         resource_backend_id: str,
-        limits: Optional[dict] = None,
-        allowed_models: Optional[list] = None,
-        spending_limits: Optional[dict] = None,
+        limits: dict | None = None,
+        allowed_models: list | None = None,
+        spending_limits: dict | None = None,
     ) -> None:
         """Apply a key's own limits and model list."""
         self._configure_key(
@@ -1551,9 +1787,9 @@ class LiteLLMBackend(backends.BaseBackend):
         self,
         client_id: str,
         resource_backend_id: str,
-        limits: Optional[dict],
-        allowed_models: Optional[list],
-        spending_limits: Optional[dict] = None,
+        limits: dict | None,
+        allowed_models: list | None,
+        spending_limits: dict | None = None,
     ) -> None:
         """Write a key's own settings and lift its own pause, in one ``/key/update``.
 
@@ -1580,7 +1816,10 @@ class LiteLLMBackend(backends.BaseBackend):
         with _KEY_METADATA_LOCK:
             current = self._current_metadata(token, record)
             fields, deduction = self._key_fields(
-                own_limits, resource_limits, self._chat_deduction(client_id, chat_spend, current)
+                own_limits,
+                resource_limits,
+                self._chat_deduction(client_id, chat_spend, current),
+                self._carried_windows(current),
             )
             metadata = {
                 **current,
@@ -1621,11 +1860,16 @@ class LiteLLMBackend(backends.BaseBackend):
             self.litellm_client.delete_keys([self._require_token(client_id, record)])
             logger.info("Deleted LiteLLM key %s", client_id)
         holders = self._key_holders(resource_backend_id, client_id)
-        for email, holder in holders.items():
+        for email in holders:
             self._apply_key_chat(email, None)
-            self.litellm_client.update_user(
-                email, {"metadata": {**self._user_metadata(holder), META_KEY: ""}}
-            )
+            # Read fresh: the listing may predate a write from another agent process
+            # (the chat account recorded on the record), and the update replaces it all.
+            current = self.litellm_client.get_user(email)
+            fresh = self._user_metadata(current) if current else {}
+            if fresh.get(META_KEY) != client_id:
+                # Gone, or moved to another key since the listing: not this key's holder.
+                continue
+            self.litellm_client.update_user(email, {"metadata": {**fresh, META_KEY: ""}})
         if holders:
             self._invalidate_users_cache()
 
@@ -1889,7 +2133,7 @@ class LiteLLMBackend(backends.BaseBackend):
         )
 
     def _write_key_budgets(
-        self, resource_backend_id: str, records: dict, resource_limits: Optional[dict]
+        self, resource_backend_id: str, records: dict, resource_limits: dict | None
     ) -> None:
         """Write each key's backstop fields, net of its holder's chat, where they changed.
 
@@ -1912,7 +2156,10 @@ class LiteLLMBackend(backends.BaseBackend):
                 else resource_limits
             )
             fields, deduction = self._key_fields(
-                own_limits, key_resource_limits, self._chat_deduction(alias, chat_spend, metadata)
+                own_limits,
+                key_resource_limits,
+                self._chat_deduction(alias, chat_spend, metadata),
+                self._carried_windows(metadata),
             )
             if (
                 (metadata.get(META_RESOURCE_LIMITS) or {}) == key_resource_limits
@@ -1936,6 +2183,7 @@ class LiteLLMBackend(backends.BaseBackend):
                         own_limits,
                         key_resource_limits,
                         self._chat_deduction(alias, chat_spend, metadata),
+                        self._carried_windows(metadata),
                     )
                     metadata[META_RESOURCE_LIMITS] = key_resource_limits
                     self._record_chat_deduction(metadata, deduction)
@@ -2065,7 +2313,7 @@ class LiteLLMBackend(backends.BaseBackend):
     @staticmethod
     def _email_of(record: dict) -> str:
         """The address a managed user is keyed by, normalized for comparison."""
-        return str(record.get("user_id") or "").strip().lower()
+        return chat_accounts.canonical_email(str(record.get("user_id") or ""))
 
     @staticmethod
     def _user_metadata(record: dict) -> dict:
@@ -2073,7 +2321,7 @@ class LiteLLMBackend(backends.BaseBackend):
         return metadata if isinstance(metadata, dict) else {}
 
     def _managed_users(self) -> dict:
-        """Return ``{email: record}`` for every internal user on the proxy.
+        """Return ``{email: record}`` for every member-role user on the proxy.
 
         The whole listing rather than one resource's slice, because ``/user/list``
         cannot filter on metadata and ownership only lives there. It is cached for part
@@ -2089,8 +2337,84 @@ class LiteLLMBackend(backends.BaseBackend):
             if email:
                 users[email] = record
         self._prune_expired_users(users)
+        self._demote_legacy_members(users)
         self._users_cache = (now, users)
         return users
+
+    @staticmethod
+    def _stamped_by_waldur(metadata: dict) -> bool:
+        """Whether the plugin has ever written ownership onto this record.
+
+        Released records count too: a removed member keeps their record, and their
+        sign-in, for the retention window.
+        """
+        return isinstance(metadata.get(META_OWNERSHIP), list) or bool(metadata.get(META_RESOURCE))
+
+    def _demote_legacy_members(self, users: dict) -> None:
+        """Switch members created as ``internal_user`` to the viewer role.
+
+        Members used to be created as ``internal_user``, a role that can mint its own
+        uncapped keys from the LiteLLM UI (see ``MEMBER_ROLE``). Runs on every fresh
+        listing, whichever command asked for it, so each record is written once and
+        then lists as a viewer. Only records the plugin stamped are touched: an
+        ``internal_user`` an admin made by hand, and any admin role, are the operator's
+        to decide. A failed write is logged and retried on the next listing.
+
+        The write carries ``user_role`` alone, so it cannot clobber metadata another
+        write changed since the listing was read.
+        """
+        for email, record in sorted(users.items()):
+            if record.get("user_role") != LEGACY_MEMBER_ROLE:
+                continue
+            if not self._stamped_by_waldur(self._user_metadata(record)):
+                continue
+            try:
+                self.litellm_client.update_user(email, {"user_role": MEMBER_ROLE})
+            except BackendError:
+                logger.exception(
+                    "Unable to switch LiteLLM user %s from %s to %s; retrying on the "
+                    "next pass",
+                    email,
+                    LEGACY_MEMBER_ROLE,
+                    MEMBER_ROLE,
+                )
+                continue
+            record["user_role"] = MEMBER_ROLE
+            logger.info(
+                "Switched LiteLLM user %s from %s to %s, which cannot mint keys",
+                email,
+                LEGACY_MEMBER_ROLE,
+                MEMBER_ROLE,
+            )
+            self._warn_about_self_minted_keys(email)
+
+    def _warn_about_self_minted_keys(self, email: str) -> None:
+        """Log every key a just-demoted member owns, for the operator to revoke.
+
+        The role switch stops new keys, not old ones: LiteLLM lets every non-admin role
+        call the model routes, so a key the member minted while they were an
+        ``internal_user`` keeps working -- uncapped, on every model, and unbilled.
+        The plugin's own keys carry no ``user_id``, so anything listed here is one it
+        did not mint. They are reported rather than deleted: they were never Waldur's,
+        and revoking someone's credential is the operator's call. Runs on every switch,
+        so a key minted after SSO handed the role back is caught by the next one.
+        """
+        try:
+            keys = self.litellm_client.list_user_keys(email)
+        except BackendError:
+            logger.exception("Unable to list the LiteLLM keys owned by %s", email)
+            return
+        for key in keys:
+            logger.warning(
+                "LiteLLM user %s owns key %s (alias %r, token %s) that Waldur did not "
+                "mint and does not bill; it still works after the switch to %s. "
+                "Revoke it with POST /key/delete if it is not wanted",
+                email,
+                key.get("key_name") or "?",
+                key.get("key_alias"),
+                key.get("token") or "?",
+                MEMBER_ROLE,
+            )
 
     def _prune_expired_users(self, users: dict) -> None:
         """Delete released records that can no longer bill any reportable month.
@@ -2098,7 +2422,10 @@ class LiteLLMBackend(backends.BaseBackend):
         Runs on a fresh listing, so at most once per membership pass. Without it every
         member ever removed would keep a record on the proxy forever. A record is only
         deleted once it is released and its last period ended before the oldest month
-        in the retention window; a hand-made user, which carries no periods, never is.
+        in the retention window, and only if the plugin created it (``META_CREATED``).
+        A user it found on the proxy -- one an operator made by hand and an older agent
+        adopted -- is left in place: the plugin releases it but does not delete it.
+        So is a record created before the marker existed; it costs only the space.
 
         Each candidate is read again just before the delete. The listing can be most of
         a pass old by now, and an address re-claimed in the meantime -- the person
@@ -2111,18 +2438,23 @@ class LiteLLMBackend(backends.BaseBackend):
         """
         cutoff = ownership.retention_cutoff(ownership.today(), self.ownership_retention_months)
 
-        def is_expired(record: Optional[dict]) -> bool:
+        def is_expired(record: dict | None) -> bool:
             if record is None:
                 return False
-            return ownership.expired(ownership.periods_of(self._user_metadata(record)), cutoff)
+            metadata = self._user_metadata(record)
+            if metadata.get(META_CREATED) is not True:
+                return False
+            return ownership.expired(ownership.periods_of(metadata), cutoff)
 
         candidates = sorted(email for email, record in users.items() if is_expired(record))
         if not candidates:
             return
         try:
-            expired = [
-                email for email in candidates if is_expired(self.litellm_client.get_user(email))
-            ]
+            expired = []
+            for email in candidates:
+                record = self.litellm_client.get_user(email)
+                if is_expired(record) and not self._holds_live_chat_account(email, record):
+                    expired.append(email)
         except BackendError:
             logger.exception("Unable to re-read expired LiteLLM users; pruning skipped")
             return
@@ -2141,6 +2473,28 @@ class LiteLLMBackend(backends.BaseBackend):
         )
         for email in expired:
             users.pop(email, None)
+
+    def _holds_live_chat_account(self, email: str, record: dict | None) -> bool:
+        """Whether the record names an Open WebUI account that still exists.
+
+        The record is the only place that says which account is the person's. Removal
+        demotes the account rather than deleting it unless the offering asks otherwise,
+        so pruning the record would leave an account the plugin made but no longer
+        recognises: on a re-add it could neither re-enable it nor create another under
+        the taken address. Such a record stays; it costs the space.
+        """
+        if self.openwebui_client is None or record is None:
+            return False
+        account_id = self._user_metadata(record).get(META_CHAT_ACCOUNT)
+        if not account_id:
+            return False
+        try:
+            account = self.openwebui_client.find_user(email)
+        except BackendError:
+            # Cannot tell, so keep it: a record kept is space, one pruned is a lockout.
+            logger.exception("Unable to look up the chat account of %s; keeping its record", email)
+            return True
+        return account is not None and str(account.get("id")) == str(account_id)
 
     def _invalidate_users_cache(self) -> None:
         """Drop the cached listing after a write that changes it.
@@ -2225,7 +2579,7 @@ class LiteLLMBackend(backends.BaseBackend):
             attributes = user_attributes.get(username)
             attributes = attributes if isinstance(attributes, dict) else {}
             raw_email = user_emails.get(username) or attributes.get("email") or ""
-            email = str(raw_email).strip().lower()
+            email = chat_accounts.canonical_email(str(raw_email))
             if not email:
                 logger.error(
                     "Offering user %s has no email address; LiteLLM and Open WebUI are "
@@ -2237,22 +2591,90 @@ class LiteLLMBackend(backends.BaseBackend):
             attributes = user_attributes.get(username)
             attributes = attributes if isinstance(attributes, dict) else {}
             full_name = str(attributes.get("full_name") or username)
+            day = ownership.today()
             try:
-                if not self._ensure_litellm_user(
-                    email, username, full_name, backend_id, chat_follows_key=follows_key
-                ):
+                claim = self._ensure_litellm_user(
+                    email, username, full_name, backend_id, chat_follows_key=follows_key, day=day
+                )
+                if claim is None:
                     continue
-                if not follows_key:
-                    self._ensure_chat_account(email, full_name)
             except BackendError:
                 logger.exception(
                     "Unable to add user %s (%s) to resource %s", username, email, backend_id
                 )
                 continue
+            if not follows_key:
+                try:
+                    self._ensure_chat_account(email, full_name, refuse_unowned=True)
+                except BackendError:
+                    logger.exception(
+                        "Unable to give %s (%s) chat on resource %s", username, email, backend_id
+                    )
+                    if claim != CLAIM_HELD:
+                        # Let go of the claim this add opened, so the member reads as
+                        # absent and the next pass adds them again, chat included.
+                        # Kept, the membership diff would count them as provisioned and
+                        # never retry, leaving them without a chat account for good.
+                        self._release_after_failed_add(
+                            email, backend_id, day, created=claim == CLAIM_CREATED
+                        )
+                    continue
             added.add(username)
         if added:
             self._invalidate_users_cache()
         return added
+
+    @staticmethod
+    def _stamped_by_plugin(metadata: dict) -> bool:
+        """Whether this plugin, of any version, ever wrote ownership onto the record.
+
+        An ownership list counts even when empty: trimming and a failed add's undo can
+        leave a record the plugin has held with no period at all, and reading that as
+        hand-made would refuse the person for good.
+        """
+        return (
+            metadata.get(META_CREATED) is True
+            or isinstance(metadata.get(META_OWNERSHIP), list)
+            or bool(ownership.periods_of(metadata))
+        )
+
+    def _release_after_failed_add(
+        self, email: str, backend_id: str, day: str, *, created: bool
+    ) -> None:
+        """Undo the claim a failed add opened on ``day`` (``ownership.unclaim``).
+
+        A record is deleted only if this add created it and nothing has recorded a chat
+        account on it since -- another pass adding the same person at once may have. Any
+        other record keeps whatever remains, even no period at all: it may be the only
+        thing naming the person's chat account, and ``waldur_created`` lets the next add
+        claim it rather than refuse it as hand-made.
+        """
+        try:
+            existing = self.litellm_client.get_user(email)
+            if existing is None:
+                return
+            metadata = self._user_metadata(existing)
+            periods = ownership.periods_of(metadata)
+            if ownership.current_owner(periods) != backend_id:
+                return
+            periods = ownership.unclaim(periods, backend_id, day)
+            if not periods and created and not metadata.get(META_CHAT_ACCOUNT):
+                self.litellm_client.delete_users([email])
+            else:
+                self.litellm_client.update_user(
+                    email, {"metadata": ownership.stamp(metadata, periods)}
+                )
+        except BackendError:
+            # The period stays open, so the membership diff counts the person as
+            # provisioned and will not add them again: an operator has to step in.
+            logger.exception(
+                "Unable to undo the claim on %s after a failed add; the member stays "
+                "listed on resource %s without chat until removed and re-added",
+                email,
+                backend_id,
+            )
+        finally:
+            self._invalidate_users_cache()
 
     def _ensure_litellm_user(
         self,
@@ -2262,8 +2684,12 @@ class LiteLLMBackend(backends.BaseBackend):
         backend_id: str,
         *,
         chat_follows_key: bool = False,
-    ) -> bool:
-        """Create or adopt the proxy-side user record. False means "not ours to touch".
+        day: str | None = None,
+    ) -> str | None:
+        """Create or claim the proxy-side user record. None means "not ours to touch".
+
+        Otherwise one of ``CLAIM_CREATED``, ``CLAIM_OPENED`` (a record that existed,
+        claimed from released) or ``CLAIM_HELD`` (the resource already held it open).
 
         A LiteLLM user id is global, and here it is an email address, so one person has
         exactly one record on the proxy no matter how many resources they hold. That is
@@ -2273,24 +2699,28 @@ class LiteLLMBackend(backends.BaseBackend):
         the first resource's chat billing onto the second one silently, and the person
         would keep using the chat throughout.
 
-        A record with no owner stamped on it is adopted rather than refused: it is
-        either a user an admin added by hand before Waldur managed this offering, or one
-        left behind by an interrupted add, and in both cases the alternative is a
-        resource that can never provision its own member.
+        A record the plugin never stamped -- no ownership at all -- is **refused** too.
+        It is a user an operator made by hand, or one the proxy made itself, and
+        adopting it put it on the plugin's books: released with the member and, once
+        the retention window passed, deleted. The operator deletes it (the next pass
+        then creates the plugin's own) or keeps it out of Waldur's hands.
 
         "Owned" means an open ownership period. A record whose period on another
         resource has closed -- the person was removed there -- is free to claim: the
         claim opens a new period from today, and the closed one keeps billing the days
-        before it to the resource the person left.
+        before it to the resource the person left. That record carries periods, so the
+        plugin stamped it once: it is the plugin's to claim.
 
         ``chat_follows_key`` stamps an empty ``META_KEY``: chat follows a key here and
         none is assigned yet. An existing stamp is kept -- the metadata is carried over,
         not replaced, so a re-add never loses the key the person holds.
         """
-        day = ownership.today()
+        day = day or ownership.today()
         existing = self.litellm_client.get_user(email)
         if existing is None:
-            initial = {META_KEY: ""} if chat_follows_key else {}
+            initial: dict = {META_CREATED: True}
+            if chat_follows_key:
+                initial[META_KEY] = ""
             self.litellm_client.create_user(
                 email,
                 user_email=email,
@@ -2298,10 +2728,19 @@ class LiteLLMBackend(backends.BaseBackend):
                 metadata=ownership.stamp(initial, ownership.claim([], backend_id, day), username),
             )
             logger.info("Created LiteLLM user %s for resource %s", email, backend_id)
-            return True
+            return CLAIM_CREATED
 
         metadata = self._user_metadata(existing)
         periods = ownership.periods_of(metadata)
+        if not self._stamped_by_plugin(metadata):
+            logger.error(
+                "LiteLLM user %s exists but was not created by Waldur; refusing to adopt "
+                "it for resource %s. Delete it on the proxy to let the agent create its "
+                "own, or leave the person out of Waldur's chat provisioning.",
+                email,
+                backend_id,
+            )
+            return None
         owner = ownership.current_owner(periods)
         if owner and owner != backend_id:
             logger.error(
@@ -2313,34 +2752,42 @@ class LiteLLMBackend(backends.BaseBackend):
                 owner,
                 backend_id,
             )
-            return False
+            return None
 
         # Re-stamped on every add, not only on adoption: the offering username can
         # change (Waldur regenerates it under some policies), and the membership diff
         # is keyed on it, so a stale one would report the member as absent forever.
         # The same write trims periods too old to bill anything, so a person who comes
         # and goes does not grow their record without bound.
+        result = CLAIM_HELD if owner == backend_id else CLAIM_OPENED
         periods = ownership.claim(self._trim_ownership(periods, day), backend_id, day)
         if chat_follows_key and META_KEY not in metadata:
             metadata = {**metadata, META_KEY: ""}
-        self.litellm_client.update_user(
-            email,
-            {
-                "user_email": email,
-                "user_alias": full_name,
-                "metadata": ownership.stamp(metadata, periods, username),
-            },
-        )
-        logger.info("Adopted existing LiteLLM user %s for resource %s", email, backend_id)
-        return True
+        fields = {
+            "user_email": email,
+            "user_alias": full_name,
+            "metadata": ownership.stamp(metadata, periods, username),
+        }
+        # An existing ``internal_user`` taken on by this add -- one an agent from before
+        # members were viewers created -- could mint its own keys. Admin roles are left
+        # alone: the operator gave them on purpose, and demoting one would lock them out.
+        demoting = existing.get("user_role") == LEGACY_MEMBER_ROLE
+        if demoting:
+            fields["user_role"] = MEMBER_ROLE
+        self.litellm_client.update_user(email, fields)
+        logger.info("Claimed existing LiteLLM user %s for resource %s", email, backend_id)
+        if demoting:
+            self._warn_about_self_minted_keys(email)
+        return result
 
     def _ensure_chat_account(
         self,
         email: str,
-        full_name: Optional[str] = None,
+        full_name: str | None = None,
         *,
         create_missing: bool = True,
         new_role: str = ROLE_ACTIVE,
+        refuse_unowned: bool = False,
     ) -> bool:
         """Make sure the person can sign in to the chat surface, if there is one.
 
@@ -2348,11 +2795,18 @@ class LiteLLMBackend(backends.BaseBackend):
         login. What still runs is the *re-enable*, because a previous removal demoted
         the account and an SSO login into a demoted account does not restore it.
 
+        ``refuse_unowned`` raises when an account under the address is not the person's,
+        rather than leaving it be; only the add path asks for it (see there).
+
         ``create_missing=False`` re-enables only. Restore uses it: an account that is
         not there was not paused by this plugin, and restore has no display name to
         create one under -- it knows the offering username, not the person's name.
 
-        A missing account is created with ``new_role``; returns whether one was.
+        A missing account is created with ``new_role`` and the person's derived password,
+        and recorded as theirs; returns whether one was. An existing account is
+        re-enabled only if it is the one recorded (or bindable, see ``_owned_chat_account``):
+        under ``managed_password``, a ``pending`` account someone registered under the
+        address is not the person's.
         """
         if self.openwebui_client is None:
             return False
@@ -2368,16 +2822,217 @@ class LiteLLMBackend(backends.BaseBackend):
                     email,
                 )
                 return False
-            self.openwebui_client.create_user(
-                email, str(full_name or email), str(self.initial_password), role=new_role
-            )
-            logger.info("Created Open WebUI account for %s", email)
+            self._create_chat_account(email, full_name, new_role)
             return True
 
-        if str(account.get("role")) == ROLE_DISABLED:
-            self.openwebui_client.set_role(account, ROLE_ACTIVE)
-            logger.info("Re-enabled the Open WebUI account of %s", email)
+        self._reenable_chat_account(email, account, refuse_unowned=refuse_unowned)
         return False
+
+    def _reenable_chat_account(self, email: str, account: dict, *, refuse_unowned: bool) -> None:
+        """Promote the person's demoted account; leave one that is not theirs alone."""
+        client = self.openwebui_client
+        if client is None:
+            return
+        role = str(account.get("role") or "")
+        if role not in (ROLE_ACTIVE, ROLE_DISABLED):
+            # An admin who is also a project member: access set outside the plugin,
+            # which it neither grants nor takes away (see ``_revoke_chat_access``).
+            logger.info("Open WebUI account of %s has role %s; leaving it untouched", email, role)
+            return
+        owned = self._owned_chat_account(email, account)
+        if owned is None:
+            if refuse_unowned:
+                # The add path. Reporting the member as provisioned here would have the
+                # membership diff never retry them, so once an operator sets the cutoff
+                # or removes the squatter's account, nothing would give them chat. The
+                # caller undoes the claim instead and the next pass tries again.
+                msg = (
+                    f"The Open WebUI account under {email} is not one Waldur created or "
+                    "can adopt; the member gets no chat until it is resolved"
+                )
+                raise OpenWebUIError(msg)
+            return
+        if str(owned.get("role")) == ROLE_DISABLED:
+            client.set_role(owned, ROLE_ACTIVE)
+            logger.info("Re-enabled the Open WebUI account of %s", email)
+
+    def _create_chat_account(self, email: str, full_name: str | None, role: str) -> None:
+        """Create the person's account and record it as the plugin's.
+
+        If the record cannot be written, the account is deleted again and the error
+        raised: an account the plugin made but did not record would read as someone
+        else's from then on, and the person could never be given access. The next pass
+        creates it afresh.
+        """
+        client = self.openwebui_client
+        if client is None:
+            return
+        created = client.create_user(
+            email,
+            str(full_name or email),
+            chat_accounts.derived_password(str(self.password_secret), email),
+            role=role,
+        )
+        account_id = str(created.get("id") or "")
+        if not account_id:
+            # Left unrecorded it could never be given access; read the id back instead.
+            found = client.find_user(email) or {}
+            account_id = str(found.get("id") or "")
+        if not account_id:
+            msg = f"Open WebUI created an account for {email} but returned no id"
+            raise OpenWebUIError(msg)
+        try:
+            if not self._bind_chat_account(email, account_id, created=True):
+                msg = f"No LiteLLM user for {email} to record their Open WebUI account on"
+                raise LiteLLMBackendError(msg)
+        except BackendError:
+            logger.exception(
+                "Unable to record the new Open WebUI account of %s; deleting it again", email
+            )
+            try:
+                client.delete_user(account_id)
+            except BackendError:
+                logger.exception(
+                    "Unable to delete the unrecorded account %s of %s; it will read as "
+                    "someone else's from now on -- delete it in Open WebUI so the agent "
+                    "can create the person's account again",
+                    account_id,
+                    email,
+                )
+            raise
+        logger.info("Created Open WebUI account for %s", email)
+
+    def _bind_chat_account(self, email: str, account_id: str, created: bool = False) -> bool:
+        """Record ``account_id`` as the person's account on their LiteLLM user.
+
+        ``created`` says the plugin made the account with the person's derived
+        password, which is then theirs to reveal in Waldur (``initial_password``).
+
+        Read fresh, not from the listing: ``/user/update`` replaces the whole metadata,
+        and a stale copy would drop an ownership period opened since. False when the
+        person has no LiteLLM user -- they are not provisioned, so nothing is theirs.
+        """
+        record = self.litellm_client.get_user(email)
+        if record is None:
+            return False
+        metadata = self._user_metadata(record)
+        updated = {**metadata, META_CHAT_ACCOUNT: account_id}
+        if created:
+            updated[META_CHAT_CREATED] = account_id
+        if updated != metadata:
+            self.litellm_client.update_user(email, {"metadata": updated})
+            self._invalidate_users_cache()
+        return True
+
+    @property
+    def issues_initial_passwords(self) -> bool:  # type: ignore[override]
+        """Whether the plugin creates chat accounts with a password of their own."""
+        return (
+            self.openwebui_client is not None
+            and self.account_provisioning == PROVISIONING_MANAGED_PASSWORD
+            and bool(self.password_secret)
+        )
+
+    def initial_password(self, username: str) -> str | None:
+        """The derived password the plugin created ``username``'s chat account with.
+
+        Only for an account the plugin created and still records as theirs: one it
+        bound (IdP-backed, or made by an older agent with the shared password) has a
+        password the plugin never knew. None as well when the username matches more
+        than one held record, rather than guessing which address the account is under.
+        """
+        if not self.issues_initial_passwords:
+            return None
+        candidates = [
+            email
+            for email, record in self._managed_users().items()
+            if self._created_chat_account(self._user_metadata(record), username)
+        ]
+        if len(candidates) != 1:
+            return None
+        return chat_accounts.derived_password(str(self.password_secret), candidates[0])
+
+    @staticmethod
+    def _created_chat_account(metadata: dict, username: str) -> bool:
+        """Whether ``metadata`` is ``username``'s, held, with an account the plugin made."""
+        account = metadata.get(META_CHAT_ACCOUNT)
+        return (
+            str(metadata.get(META_USERNAME) or "") == username
+            and ownership.current_owner(ownership.periods_of(metadata)) is not None
+            and bool(account)
+            and metadata.get(META_CHAT_CREATED) == account
+        )
+
+    def _provisioned_before_cutoff(self, metadata: dict) -> bool:
+        """Whether the person held an entitlement here before the migration cutoff.
+
+        Only then can an account older than the cutoff be one the plugin made for them.
+        Without this, an account someone registered under the address before the
+        upgrade -- for a person provisioned only after it -- would be adopted by age.
+        A period with no known start predates dated ownership, and so the cutoff.
+        """
+        cutoff = self.bind_accounts_created_before
+        if cutoff is None:
+            return False
+        if self._stamped_by_plugin(metadata) and metadata.get(META_CREATED) is not True:
+            # Stamped, but not by this version: an agent from before the upgrade made
+            # or adopted it, so the person was provisioned before it. Read this way, a
+            # long-gone member's trimmed periods do not hide that.
+            return True
+        cutoff_day = datetime.datetime.fromtimestamp(cutoff, tz=datetime.timezone.utc)
+        return any(
+            period[ownership.PERIOD_FROM] is None
+            or period[ownership.PERIOD_FROM] < cutoff_day.date().isoformat()
+            for period in ownership.periods_of(metadata)
+        )
+
+    def _owned_chat_account(self, email: str, account: dict) -> dict | None:
+        """``account`` if it is the person's -- created or bound by the plugin -- else None.
+
+        The recorded id is read fresh from the proxy, so an account created or bound
+        earlier in the same pass is recognised. An account that is not the recorded one
+        is bound when its origin vouches for the address:
+
+        - under ``sso``, always: the identity provider makes every account, and those
+          from LDAP or trusted-header sign-in carry no ``oauth``/``scim`` to tell them
+          apart, so demanding one would leave such members unable to be re-added or
+          restored. ``ENABLE_SIGNUP=False`` is what keeps anyone else from making one.
+        - under ``managed_password``, only when IdP-backed, or older than the migration
+          cutoff *and* the person was provisioned before it. Anything else -- a
+          self-registered or hand-made account -- is left alone.
+
+        Either way this also rebinds the person's new account after the old one was
+        deleted on an earlier removal.
+        """
+        account_id = str(account.get("id") or "")
+        if not account_id:
+            return None
+        record = self.litellm_client.get_user(email)
+        if record is None:
+            return None
+        metadata = self._user_metadata(record)
+        if metadata.get(META_CHAT_ACCOUNT) == account_id:
+            return account
+        bindable = (
+            self.account_provisioning != PROVISIONING_MANAGED_PASSWORD
+            or chat_accounts.is_identity_backed(account)
+            or (
+                self._provisioned_before_cutoff(metadata)
+                and chat_accounts.created_before(account, self.bind_accounts_created_before)
+            )
+        )
+        if bindable and self._bind_chat_account(email, account_id):
+            logger.info("Bound the existing Open WebUI account of %s", email)
+            return account
+        logger.warning(
+            "The Open WebUI account of %s (%s) was not created by Waldur, nor by the "
+            "identity provider, so it is not given access. If it is the person's, "
+            "set openwebui.bind_accounts_created_before (an account an older agent "
+            "made) or bind it by hand (README: Binding an account by hand).",
+            email,
+            account_id,
+        )
+        return None
 
     def remove_users_from_resource(
         self, waldur_resource: WaldurResource, usernames: set, **kwargs: object
@@ -2493,7 +3148,14 @@ class LiteLLMBackend(backends.BaseBackend):
                 "Open WebUI account of %s has role %s; leaving it untouched", email, role
             )
             return
-        if permanent and self.remove_chat_accounts:
+        # Deleted only if it is the person's. Any other account under the address is
+        # demoted instead: that ends the access as fully, and destroys nothing the
+        # plugin did not make.
+        if (
+            permanent
+            and self.remove_chat_accounts
+            and self._owned_chat_account(email, account) is not None
+        ):
             self.openwebui_client.delete_user(str(account.get("id")))
             logger.info("Deleted the Open WebUI account of %s", email)
             return
@@ -2505,7 +3167,7 @@ class LiteLLMBackend(backends.BaseBackend):
         logger.info("Disabled the Open WebUI account of %s", email)
 
     def _set_chat_access_for_resource(
-        self, resource_backend_id: str, *, enabled: bool, key_records: Optional[dict] = None
+        self, resource_backend_id: str, *, enabled: bool, key_records: dict | None = None
     ) -> bool:
         """Enable or disable the chat surface for every member of one resource.
 
@@ -2638,10 +3300,16 @@ class LiteLLMBackend(backends.BaseBackend):
             metadata = self._user_metadata(record)
             try:
                 if metadata.get(META_KEY) != alias:
-                    self.litellm_client.update_user(
-                        email, {"metadata": {**metadata, META_KEY: alias}}
-                    )
-                    stamped = True
+                    # Read fresh before the write: ``/user/update`` replaces the whole
+                    # metadata, and the listing can predate a write made by another
+                    # agent process -- the chat account recorded on the record, which
+                    # this would otherwise drop and lock the person out of chat.
+                    current = self.litellm_client.get_user(email)
+                    if current is not None:
+                        self.litellm_client.update_user(
+                            email, {"metadata": {**self._user_metadata(current), META_KEY: alias}}
+                        )
+                        stamped = True
                 key = records.get(alias) if alias else None
                 # Judged by the key's own pause and Waldur's flag, not by ``blocked``:
                 # the keys of a resource restored this pass are still blocked until the
@@ -2693,7 +3361,7 @@ class LiteLLMBackend(backends.BaseBackend):
         }
 
     def _apply_key_chat(
-        self, email: str, key: Optional[dict], *, full_name: Optional[str] = None
+        self, email: str, key: dict | None, *, full_name: str | None = None
     ) -> None:
         """Open the person's chat with the key's models, or close it when ``key`` is None.
 
@@ -2730,12 +3398,22 @@ class LiteLLMBackend(backends.BaseBackend):
         which the person leaves, or the model would stay open to them in chat. Needs the
         offering's ``models`` setting: without it the plugin has no list of models to
         make groups for, and chat model access is left to the operator.
+
+        Adding to a group needs the account to be the person's (``_owned_chat_account``);
+        emptying the groups does not, since it only takes access away.
         """
         if self.openwebui_client is None or not self.models:
             return
         account = self.openwebui_client.find_user(email)
         if account is None or not account.get("id"):
             # Under SSO the account appears at first sign-in; the next pass gets it.
+            return
+        if models and (
+            str(account.get("role") or "") not in (ROLE_ACTIVE, ROLE_DISABLED)
+            or self._owned_chat_account(email, account) is None
+        ):
+            # Groups are granted only to the person's own account, and never to an
+            # elevated one: its access is set outside the plugin.
             return
         user_id = str(account["id"])
         groups = self._chat_model_groups()

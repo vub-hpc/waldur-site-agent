@@ -1,56 +1,122 @@
-"""Backend settings schema for the ceph_s3 and croit_usage backends.
+"""Backend settings schema for the ceph_s3, croit_usage and rgw_usage backends.
 
-Which keys are required depends on ``flavour``; ``settings.validate_settings``
-enforces that at backend construction. The schema lists every key the plugin
+Users are managed through RGW Admin Ops; ``settings.validate_settings`` enforces
+the required keys at backend construction, and refuses croit's former management
+settings with the steps that migrate them. The schema lists every key the plugin
 reads, so a misspelt one is reported.
 """
 
 from __future__ import annotations
 
-from typing import Literal, Optional
+from typing import Literal
 
-from pydantic import Field
+from pydantic import BaseModel, Field
+from waldur_site_agent.common.plugin_schemas import (
+    SECRET,
+    SENSITIVE,
+    CommonBackendSettingsSchema,
+)
 
-from waldur_site_agent.common.plugin_schemas import SECRET, CommonBackendSettingsSchema
+
+class CroitReportingSettings(BaseModel):
+    """croit's address and credentials, for reading its statistics only."""
+
+    api_url: str = Field(description="croit API URL", json_schema_extra=SENSITIVE)
+    token: str | None = Field(default=None, description="croit API token", json_schema_extra=SECRET)
+    username: str | None = Field(default=None, description="croit username")
+    password: str | None = Field(
+        default=None, description="croit password", json_schema_extra=SECRET
+    )
+    verify_ssl: bool | None = Field(
+        default=None, description="Verify TLS (default true)", json_schema_extra=SENSITIVE
+    )
+    timeout: float | None = Field(default=None, description="HTTP timeout in seconds")
+    bucket_state_file: str | None = Field(
+        default=None,
+        description=(
+            "File remembering the buckets each account resource held this billing "
+            "period, so buckets deleted before an agent restart stay billed"
+        ),
+        json_schema_extra=SENSITIVE,
+    )
 
 
 class CephS3BackendSettingsSchema(CommonBackendSettingsSchema):
-    """Settings for the ``ceph_s3`` (management) and ``croit_usage`` (reporting) backends."""
+    """Settings for the ``ceph_s3``, ``croit_usage`` and ``rgw_usage`` backends.
 
-    flavour: Optional[Literal["croit", "radosgw", "CROIT", "RADOSGW"]] = Field(
-        default=None, description="'croit' (default) or 'radosgw'"
+    ``ceph_s3`` is the management backend; the other two are reporting backends.
+    """
+
+    flavour: Literal["radosgw", "RADOSGW"] | None = Field(
+        default=None, description="'radosgw', the only one (may be left out)"
     )
-    s3_endpoint: Optional[str] = Field(
-        default=None, description="S3 endpoint users connect to (required)"
+    s3_endpoint: str | None = Field(
+        default=None, description="S3 endpoint users connect to (required)",
+        json_schema_extra=SENSITIVE,
     )
-    s3_region: Optional[str] = Field(default=None, description="S3 region (default 'default')")
-    # croit flavour
-    api_url: Optional[str] = Field(default=None, description="croit API URL (croit flavour)")
-    username: Optional[str] = Field(default=None, description="croit username (croit flavour)")
-    password: Optional[str] = Field(
-        default=None, description="croit password (croit flavour)", json_schema_extra=SECRET
+    s3_region: str | None = Field(default=None, description="S3 region (default 'default')")
+    tenant_template: str | None = Field(
+        default=None,
+        description=(
+            "RGW tenant each new resource gets for itself, and its backend id. Must "
+            "contain {resource_uuid} or {resource_slug}; fields can be cut with "
+            "{field:.N}. Default: '{customer_abbreviation:.12}_{project_name:.12}_"
+            "{resource_name:.20}_{resource_uuid:.8}'. Fields: resource_slug, "
+            "resource_uuid, resource_name, customer_slug, customer_uuid, "
+            "customer_name, customer_abbreviation, project_slug, project_uuid, "
+            "project_name, offering_slug, offering_uuid"
+        ),
+        json_schema_extra=SENSITIVE,
     )
-    token: Optional[str] = Field(
-        default=None, description="croit API token, instead of username/password",
-        json_schema_extra=SECRET
+    default_tenant: str | None = Field(
+        default=None,
+        description=(
+            "No longer supported: one tenant shared by every resource. The agent "
+            "refuses to start while it is set"
+        ),
     )
-    default_tenant: Optional[str] = Field(default=None, description="RGW tenant for new users")
-    default_storage_class: Optional[str] = Field(
-        default=None, description="Default storage class for new users"
+    default_storage_class: str | None = Field(
+        default=None,
+        description="Default storage class for new users; needs default_placement",
     )
-    # radosgw flavour
-    admin_access_key: Optional[str] = Field(
-        default=None, description="RGW admin access key (radosgw flavour)", json_schema_extra=SECRET
+    # RGW Admin Ops
+    admin_access_key: str | None = Field(
+        default=None, description="RGW admin access key (required)", json_schema_extra=SECRET
     )
-    admin_secret_key: Optional[str] = Field(
-        default=None, description="RGW admin secret key (radosgw flavour)", json_schema_extra=SECRET
+    admin_secret_key: str | None = Field(
+        default=None, description="RGW admin secret key (required)", json_schema_extra=SECRET
     )
-    admin_path: Optional[str] = Field(
-        default=None, description="RGW admin API path (default 'admin')"
+    admin_path: str | None = Field(
+        default=None, description="RGW admin API path (default 'admin')",
+        json_schema_extra=SENSITIVE,
+    )
+    croit_reporting: CroitReportingSettings | None = Field(
+        default=None,
+        description=(
+            "croit connection for croit_usage reporting: croit is read for its "
+            "statistics only"
+        ),
+    )
+    rgw_accounts: bool | None = Field(
+        default=None,
+        description=(
+            "Provision an RGW account with its own root user per resource, so "
+            "consumers manage IAM users and policies themselves (Ceph 20.2.2 or later)"
+        ),
+    )
+    storage_size: Literal["logical", "allocated"] | None = Field(
+        default=None,
+        description=(
+            "Bucket size rgw_usage bills: 'logical' (default; the bytes stored, "
+            "as croit's statistics bill them) or 'allocated' (RGW size_actual, "
+            "including allocation overhead)"
+        ),
     )
     # both
-    default_placement: Optional[str] = Field(
+    default_placement: str | None = Field(
         default=None, description="Default placement target for new users"
     )
-    verify_ssl: Optional[bool] = Field(default=None, description="Verify TLS (default true)")
-    timeout: Optional[float] = Field(default=None, description="HTTP timeout in seconds (default 30)")
+    verify_ssl: bool | None = Field(
+        default=None, description="Verify TLS (default true)", json_schema_extra=SENSITIVE
+    )
+    timeout: float | None = Field(default=None, description="HTTP timeout in seconds (default 30)")

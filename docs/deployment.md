@@ -17,7 +17,8 @@ This guide covers production deployment of Waldur Site Agent using systemd servi
 
 ## Deployment Overview
 
-The agent can run in 4 different modes, deployed as separate systemd services:
+The agent can run in 4 different modes, deployed as separate systemd services (or as separate
+containers, see [Running in Docker](docker.md)):
 
 1. **agent-order-process**: Processes orders from Waldur
 2. **agent-report**: Reports usage data to Waldur
@@ -37,7 +38,45 @@ The agent can run in 4 different modes, deployed as separate systemd services:
 - agent-event-process
 - agent-report
 
-**Note**: Only one combination can be active at a time.
+**Note**: Each offering is served by one combination, chosen by its `stomp_enabled`
+setting: `agent-order-process` skips offerings with `stomp_enabled: true`, and
+`agent-event-process` acts only on those, so both may run against one configuration
+with mixed offerings. Run one instance of `agent-event-process` and of
+`agent-order-process`; `agent-report` and `agent-membership-sync` may run more.
+The Helm chart enforces the single instance, including during rollouts; see
+[High Availability](#high-availability).
+
+## One-shot usage report
+
+`waldur_site_report -c /etc/waldur/waldur-site-agent-config.yaml` runs the same usage report as
+`agent-report` and exits. The exit status is non-zero when any offering fails, so a timer
+or cron job can alert on it. Use it when the report has to run at a fixed time, and leave
+`waldur-agent-report.service` disabled. Running both pushes usage twice.
+
+The command does not write the liveness heartbeat. On a host that also runs a daemon,
+that run must not refresh the daemon's heartbeat file, or a stalled daemon keeps
+looking alive.
+
+Waldur leaves a usage-reporting agent Active between runs. The report service
+does not go idle, and the offering's usage-reporting integration does not go
+disconnected, however long the gap is. The processor's last run and the
+integration row's last request time are the record of the last report. The
+other agent services still go idle after 10 minutes without a processor run,
+and the other integration rows still go disconnected after an hour without a
+request. A failed report is this command's non-zero exit, which the timer or
+cron can alert on.
+
+A systemd timer that starts a oneshot service does not start a second run while the
+first is still active. Cron does not. Wrap the command so a slow run cannot overlap
+the next one:
+
+```bash
+15 6 * * * flock -n /run/waldur-site-report.lock \
+  waldur_site_report -c /etc/waldur/waldur-site-agent-config.yaml
+```
+
+`flock -n` does not start the report when the lock is held, and it exits non-zero.
+An alert on any non-zero status also fires while a run is still going.
 
 ## Systemd Service Setup
 
@@ -140,6 +179,9 @@ agent stops refreshing it while a STOMP consumer stays disconnected for longer t
 `WALDUR_SITE_AGENT_STOMP_UNHEALTHY_AFTER_MINUTES` (default 15), so the check fails about that
 long plus 300 seconds into a broker outage.
 
+What the agent recovers from on its own, and how long that takes, is described in
+[Event Mode: Broker Failures and Recovery](event-mode-broker-failures.md).
+
 ## Service Management
 
 ### Check Service Status
@@ -229,8 +271,8 @@ offerings:
 
 - The STOMP login uses the offering's static `waldur_api_token`. A configuration that combines
   `stomp_enabled: true` with OIDC-only authentication fails validation, and the agent exits.
-- `global_proxy` does not apply to the STOMP WebSocket yet. If the broker is only reachable
-  through a proxy, set `https_proxy` (or `http_proxy`) in the unit's environment.
+- `global_proxy` applies to the STOMP WebSocket as well, except an `https://` proxy URL, which the
+  WebSocket cannot use. With one, set `https_proxy` (or `http_proxy`) in the unit's environment.
 - `waldur_site_agent -m event_process` still needs `agent-report` for usage reporting.
 
 ## Monitoring and Alerting
@@ -518,7 +560,12 @@ Each backend's plugin must be installed in the agent's environment
 For HA deployment:
 
 - Run one set of services per offering configuration; two agents processing the same offering
-  race each other on orders
+  race each other on orders and API key commands. An API key acknowledgement does not name the
+  command it answers, so a race can leave Waldur storing a rotated-away key value that the
+  backend no longer accepts. The Helm chart refuses more than one replica of
+  event-process or order-process, and any rollout strategy other than `Recreate`, which would
+  run the old and new pod together; for systemd and Docker deployments this note is the only
+  guard
 - Restart is automatic (`Restart=on-failure`); use the per-unit liveness check above for
   monitoring
 - Implement cluster-level monitoring

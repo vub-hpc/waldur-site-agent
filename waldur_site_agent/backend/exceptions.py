@@ -1,6 +1,5 @@
 """Generic exceptions and errors for backends."""
 
-from typing import Union
 
 
 class BackendError(Exception):
@@ -20,10 +19,19 @@ class ConfigurationError(Exception):
     """Agent configuration is incorrect."""
 
 
+class OrderRejectedError(Exception):
+    """Raised by ``evaluate_pending_order`` to reject an order with a reason.
+
+    The processor rejects the order and passes the message to Waldur as the
+    provider's rejection comment, so the consumer sees why. Returning
+    ``PendingOrderDecision.REJECT`` still rejects without a comment.
+    """
+
+
 class OfferingUserAccountLinkingRequiredError(Exception):
     """Linking a user to the offering user is required."""
 
-    def __init__(self, message: str, comment_url: Union[str, None] = None) -> None:
+    def __init__(self, message: str, comment_url: str | None = None) -> None:
         """Initialize exception with message and optional comment URL.
 
         Args:
@@ -37,7 +45,7 @@ class OfferingUserAccountLinkingRequiredError(Exception):
 class OfferingUserAdditionalValidationRequiredError(Exception):
     """Additional validation for the offering user is required."""
 
-    def __init__(self, message: str, comment_url: Union[str, None] = None) -> None:
+    def __init__(self, message: str, comment_url: str | None = None) -> None:
         """Initialize exception with message and optional comment URL.
 
         Args:

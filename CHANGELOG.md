@@ -1,46 +1,56 @@
 # Changelog
 
-## 1.0.8-rc.12 - 2026-10-24
+## 1.0.8-rc.19 - 2026-11-30
 
-- **SLURM**: Report the same usage in CLI and REST mode, and keep limits and associations intact against a real slurmrestd (#77, #76).
-- **SLURM**: Add a configurable offset for Lustre project quota IDs, and report unknown Lustre quota keys (gh-24).
-- **SLURM**: Move the account's DefaultQOS along with the QoS swap (#16).
-- **SLURM**: Name LDAP project groups after the resolved backend ID (gh-23).
-- **SLURM**: Build the account diagnostics client from the offering's backend settings, and read SDK limits correctly (#65, #60).
-- **LDAP**: Take usernames and POSIX IDs from Waldur instead of the directory (#17).
-- **LDAP**: Write Waldur's project groups and apply provider project group events straight away. Personal groups are now optional, and group descriptions can include the organization slug through a configurable template. The waldur-managed marker is no longer written (#41, waldur/waldur-mastermind#626, waldur/waldur-mastermind#649, #68).
-- **LDAP**: Release accounts when a user loses their last offering access, but only once their removal is confirmed (waldur/waldur-mastermind#413).
-- **LDAP roles**: Add a new ldap-roles backend and extract the LDAP client into a shared `ldap-client` package.
-- **Azure**: Move the Azure plugin into the agent workspace (#8).
-- **Rancher KC CRD**: Import existing Rancher project and cluster access into Waldur, match Keycloak members by civil code, and send the organization and project slug to the operator (#70, waldur/waldur-mastermind#702).
-- **Envoy AI Gateway**: Manage resource API keys one by one: request, assign, cap, pause, resume and delete. Commands that would give a key any model list other than All models are refused (#30, waldur/waldur-mastermind#745).
-- **LiteLLM**: Support per-key API keys with their own usage reporting, and let a person's chat follow the key assigned to them. A holder's chat now counts in their key's proxy budget and is billed to the resource that owned the address on that day (#66, #75, #72).
-- **LiteLLM**: Copy Waldur's day, week and month spending limits onto keys, and report key usage per day. Key budgets reset on the 1st of the month to match Waldur's limits, so the `budget_duration` setting is now ignored (#85, #73).
-- **LiteLLM**: Add Open WebUI integration and an option to derive a key's backend_id from the resource UUID instead of its slug. The docs now lead with per-model pricing (#15, #22, #74).
-- **DigitalOcean/Harbor**: Run the plugin create logic on the order path, and adopt the agent's own droplet or project when an order is retried (#47, #56).
-- **OKD**: Pass the CA bundle path to the Kubernetes client as `ssl_ca_cert` (#62).
-- **Core**: Stop creating default API keys on offerings that manage keys one by one, and leave all-time spending limits to Waldur's pause. The new `api_key_final_report_days` setting re-sends each key's previous-month usage during the first days of a month (#71, waldur/waldur-mastermind#841).
-- **Core**: Add settings schemas for every backend with per-role validation, mark secret settings, and export a plugin catalogue for Waldur (#53, #79).
-- **Core**: Honour `global_proxy` in event mode, including the STOMP WebSocket, and support SOCKS proxies (#44, #57).
-- **Core**: Process STOMP messages off the receiver thread and ack them after handling. Dropped consumers now reconnect, and the liveness check fails while they stay down. The default STOMP port now comes from `websocket_use_tls` (#38, #45, #61).
-- **Core**: Route every Waldur client through OIDC-aware auth (#43).
-- **Core**: Reserve ERRED for backend failures, and log failed user additions with their cause instead of hiding them (#46, #58).
-- **Core**: Add `preserve_unmanaged_backend_users` so membership sync keeps users added by the provider. Membership sync also no longer removes service and course accounts, skips backend metadata writes that haven't changed, and handles preserve-mode removals when the unfiltered offering-user fetch fails.
-- **Core**: Keep polling and event agents working when identity registration is refused or the agent identity is unavailable (waldur/waldur-mastermind#385, #24).
-- **Core**: Keep the health and readiness probes from importing the API client and plugins (#31).
-- **Core**: Fix `get_client` stripping hostname characters instead of the `/api` suffix.
-- **Core**: Report a rejected token in diagnostics instead of crashing (#59).
-- **Testing**: Keep supplied UUIDs in order templates and generate a new UUID per render (#63).
-- **Docker**: Build the image on `python:3.13-alpine3.24`, which ships Brotli 1.2.1 (#88).
-- **Dependencies**: Upgrade waldur-api-client to 8.1.3rc10, and bump certifi, anyio, oauthlib, pyjwt and urllib3 for security fixes.
-- **Docs**: Bring the install, deployment, configuration, architecture, SLURM and offering-user docs in line with the code, and fix dead links. Config reference tables are now generated, and every config example in the docs is validated in CI (#48, #49, #50, #51, #52, #54, waldur/waldur-docs#31).
+- **Core**: Load an offering's configuration from Waldur, including every offering of a cluster from one `configuration_source: waldur` block. Docs now cover the `site_agent` token template and the `OFFERING.MANAGE_AGENT` permission. ([#80], [#129], [waldur/waldur-mastermind#1276])
+- **Core**: Manage resource API keys one by one (request, assign, cap, pause, resume, delete). Offerings that manage keys individually no longer mint default keys, and members of resources with no keys keep syncing. ([#30], [#71], [#87])
+- **Core**: Add per-period spending limits and per-day usage reporting, and leave all-time limits to Waldur's pause. ([#85], [waldur/waldur-mastermind#841])
+- **Core**: Apply resource option changes from UPDATE orders. Sync resource limits through the provider resource listing. ([#106], [waldur/waldur-mastermind#1253])
+- **Core**: Add a one-shot usage report command.
+- **Core**: Make STOMP more reliable. Messages are processed off the receiver thread and acked after handling, dropped consumers reconnect, and liveness fails while they stay down. ([#38], [#45])
+- **Core**: Honour `global_proxy` in event mode, including the STOMP WebSocket, and support SOCKS proxies. Default the STOMP port from `websocket_use_tls`. ([#44], [#57], [#61])
+- **Core**: Route every Waldur client through OIDC-aware auth and send personal access tokens as Bearer. ([#43], [#89])
+- **Core**: Keep polling and event agents working when agent identity registration is refused or unavailable. ([#24], [waldur/waldur-mastermind#385])
+- **Core**: Release offering-user accounts only when their removal is confirmed. Reserve ERRED for backend failures, and log failed user additions with their cause. ([waldur/waldur-mastermind#413], [#46], [#58])
+- **Core**: Stop membership sync from removing service and course accounts. Add `preserve_unmanaged_backend_users`, and skip unchanged backend metadata writes.
+- **Core**: Take STOMP message types from `waldur-api-client`. Use the `Marketplace.SiteAgent` offering type name. ([waldur/waldur-mastermind#1338], [waldur/waldur-mastermind#403])
+- **Core**: Mark secret plugin settings and export a plugin catalogue for Waldur, listing connection-relevant settings. Every backend now has a settings schema. ([#79], [#114], [#53])
+- **Core**: Drop Python 3.9 support. ([#122])
+- **Helm**: Refuse two agents processing the same offering, and skip polled offerings in event-process reconciliation sweeps. ([waldur/waldur-mastermind#1137], [#123])
+- **Image**: Build the image on `python:3.13-alpine3.24`, keep the health probe off the API client and plugin imports, and write the healthcheck in exec form. ([#88], [#31], [waldur/waldur-mastermind#1255])
+- **ceph-s3**: Rework the plugin: one RGW tenant per resource (also its backend ID), users managed through RGW Admin Ops, and croit kept for statistics. RGW metering (`rgw_usage`) runs without croit. ([#105], [#107], [#109], [#110], [#126], [#127], [#108])
+- **ceph-s3**: Suspend on pause and clear account IAM before termination. ([#111])
+- **LiteLLM**: Add Open WebUI integration and support per-key API keys, per-key usage and key-based chat. ([#15], [#66])
+- **LiteLLM**: Reset key budgets monthly and keep them across rotation. The holder's chat counts toward a key's budget, and chat usage is billed to the resource that owned the address that day. ([#73], [#97], [#75], [#72])
+- **LiteLLM**: Create members as `internal_user_viewer` and mint keys as `llm_api`. Give each managed chat account its own password and act only on accounts Waldur made. Report prompt-cache tokens. ([#99], [#98], [#91])
+- **Envoy AI Gateway**: Refuse every key model list except all models. ([waldur/waldur-mastermind#745])
+- **k8s namespace**: Bill namespaces by consumption measured in Prometheus, and let orders set the Pod Security level or turn off quota enforcement where the offering allows. Register the backend as `k8s-namespace`. ([#6], [#95], [#94], [#93])
+- **LDAP**: Write Waldur's project groups, with personal groups now optional. Project group events apply straight away, and organization slugs go into descriptions from a template. ([#41], [waldur/waldur-mastermind#626], [waldur/waldur-mastermind#649], [#68])
+- **LDAP**: Take usernames and POSIX IDs from Waldur, and release accounts when a user loses their last offering access. Render welcome emails in a sandbox. ([#17], [waldur/waldur-mastermind#413], [#119])
+- **LDAP roles**: Add the `ldap-roles` backend and a shared `ldap-client` package.
+- **SLURM**: Pause accounts before termination, and move DefaultQOS along with the QoS swap. ([gh-109], [#16])
+- **SLURM**: Keep limits and associations intact on real slurmrestd, and report the same usage in CLI and REST mode. ([#76], [#77])
+- **SLURM**: Name LDAP project groups after the resolved backend ID, and add a configurable Lustre project quota ID offset. ([gh-23], [gh-24])
+- **Rancher (Keycloak CRD)**: Match members by civil code and send their shared identity provider ID. Send organization and project slugs. ([waldur/waldur-mastermind#702], [waldur/waldur-mastermind#1330])
+- **Rancher (Keycloak CRD)**: Import existing Rancher access and members added in Keycloak, with a dry run. ([#70], [waldur/waldur-mastermind#1337])
+- **Federation**: Report privileged Waldur B accounts refused by the Identity Bridge once per cycle. ([#112])
+- **Azure**: Move the Azure plugin into the agent. ([#8])
+- **DigitalOcean / Harbor**: Run plugin create logic on the order path, and adopt the agent's own droplet or project on retry. ([#47], [#56])
+- **CSCS DWDI**: Report usage as amount / unit factor in every backend. ([#116])
+- **OKD**: Pass the CA bundle path as `ssl_ca_cert`. ([#62])
+- **Docs**: Bring install, deployment, configuration and plugin docs in line with the code, and validate doc config examples in CI. ([#48], [#49], [#50], [#51], [#52], [#54])
 
-> 92 commits, 380 files changed (+59452/-8759 lines)
+> 152 commits, 498 files changed (+85296/-13370 lines)
 
 ---
 
 ## Unreleased
 
+- **Ceph S3 (breaking)**: Users and accounts are managed through RGW Admin Ops only; croit's user management (`flavour: croit`, the former default) is gone, and croit is read only for `croit_usage` statistics. An offering still configured for croit fails at agent start with the migration: an RGW admin user's keys in `admin_access_key`/`admin_secret_key`, and croit's `api_url` and token moved under `croit_reporting` (with `bucket_state_file`). Existing resources need no change. `default_storage_class` is now honoured, together with `default_placement` (#127).
+- **Ceph S3**: Every new resource gets an RGW tenant of its own, which becomes its backend id; the one user Waldur creates in it is `tenant$root` (an RGW account named `root` in account mode). `tenant_template` must name the resource (`{resource_uuid}` or `{resource_slug}`) and defaults to `{customer_abbreviation:.12}_{project_name:.12}_{resource_name:.20}_{resource_uuid:.8}`; `default_tenant` is refused. Existing `tenant$uid` and bare-uid backend ids keep working. Users are stamped `waldur-<resource uuid>@invalid` (#126).
+- **Waldur federation**: Waldur 8.1.4 and later refuse a non-staff Identity Bridge push or removal of a staff, support or identity-manager account on Waldur B with a 403. The agent now reports this as one WARNING per user per sync cycle, with no traceback, and stops sending the user to the bridge for the rest of the cycle, across profile push, membership sync and deactivation. Other Identity Bridge failures are still logged as errors with tracebacks. The plugin README explains that these users' project roles are not synced and how to handle them (#112).
+- **Helm** (breaking): The chart refuses to render with `agents.eventProcess.replicas` or `agents.orderProcess.replicas` above 1, or with either agent enabled under a strategy other than `Recreate`. Every pod processes every configured offering, so extra pods, including the old pod during a rolling update, race each other on orders and API key commands. A `helm upgrade` with such values now fails; set the replicas to 1 and the strategy to `Recreate`, and split offerings across releases to spread the load. Each agent may now set its own `agents.<name>.strategy`, which replaces the global `strategy` for that agent; the check applies to the effective strategy of event-process and order-process only, so report and membership-sync can keep scaling and use `RollingUpdate`. (waldur/waldur-mastermind#1137)
+- **Core**: event-process's periodic order and API key reconciliation now skips offerings without `stomp_enabled`. Those belong to order-process, and the overlap raced it on orders pending more than 30 minutes, so event-process and order-process can now run side by side. (#123)
 - **Core / SLURM**: New `BaseBackend._on_backend_resource_created` hook, called once the backend has accepted the resource's backend ID and before limits are set. SLURM now creates the LDAP project group, project directory and per-account QoS there, named after the persisted `backend_id` instead of the slug. This fixes `add_user` failing with `noSuchObject` (the order still reported DONE) for resources whose account name came from the project slug or a collision suffix, and stops the uniqueness retry from creating a group, directory or QoS for every name it rejects. Groups created under the old slug-derived name are renamed to the `backend_id` on the next add/remove of a user or on deletion, keeping their GID; a slug-derived name that is itself a live SLURM account is left alone (gh-23).
 - **Packaging / Docs**: Rename the `systemd-conf/*/agent-legacy.service` units to `agent-file-logging.service`. They log to files with `StandardOutput=append:`, which needs systemd 240 or newer, so the old "legacy" name was wrong. Old raw download URLs for `agent-legacy.service` now return 404. All units now restart on failure and use a per-unit liveness heartbeat. (#50)
 

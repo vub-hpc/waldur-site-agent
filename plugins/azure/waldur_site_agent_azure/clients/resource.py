@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import functools
-from typing import Any, Iterable, Optional
+from collections.abc import Iterable
+from typing import Any
 
 from azure.mgmt.resource import ResourceManagementClient, SubscriptionClient
 
 from .base import BaseAzureClient, wrap_azure_errors
+
+# Methods here return azure-mgmt models, and begin_* methods a poller that
+# wrap_azure_errors swaps for _TranslatingPoller, so their returns stay Any.
 
 
 class ResourceClient(BaseAzureClient):
@@ -40,7 +44,7 @@ class ResourceClient(BaseAzureClient):
         return self.subscription_client.subscriptions.list_locations(self.subscription_id)
 
     @wrap_azure_errors
-    def get_resource_group_locations(self) -> Optional[list[str]]:
+    def get_resource_group_locations(self) -> list[str] | None:
         """Return the regions that accept resource groups.
 
         Resource Manager itself is available everywhere, but a subscription may
@@ -59,13 +63,13 @@ class ResourceClient(BaseAzureClient):
         return self.resource_client.resource_groups.list()
 
     @wrap_azure_errors
-    def create_resource_group(self, location: str, resource_group_name: str) -> Any:
+    def create_resource_group(self, location: str, resource_group_name: str) -> Any:  # noqa: ANN401
         """Create a resource group, or update its location if it exists."""
         return self.resource_client.resource_groups.create_or_update(
             resource_group_name, {"location": location}
         )
 
     @wrap_azure_errors
-    def delete_resource_group(self, resource_group_name: str) -> Any:
+    def delete_resource_group(self, resource_group_name: str) -> Any:  # noqa: ANN401
         """Start deletion of a resource group and return the poller."""
         return self.resource_client.resource_groups.begin_delete(resource_group_name)

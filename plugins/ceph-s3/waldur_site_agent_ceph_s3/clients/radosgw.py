@@ -7,24 +7,28 @@ answers 501), and documents no way to list users when ``?list`` does exactly
 that. ``_ERROR_CODES`` below carries the measured response codes.
 """
 
+import datetime
 import logging
-from typing import Any, Optional
+import re
+from collections.abc import Iterator
+from typing import Any
 from urllib.parse import quote
 
 import httpx
 from botocore.auth import S3SigV4Auth
 from botocore.awsrequest import AWSRequest
 from botocore.credentials import Credentials
-
 from waldur_site_agent.backend.exceptions import BackendError
 
-from ..exceptions import (
+from waldur_site_agent_ceph_s3.clients.base import _TENANT_RE, BaseS3AdminClient
+from waldur_site_agent_ceph_s3.exceptions import (
+    CephS3AccountExistsError,
+    CephS3AccountNotFoundError,
     CephS3APIError,
     CephS3AuthenticationError,
     CephS3UserExistsError,
     CephS3UserNotFoundError,
 )
-from .base import BaseS3AdminClient
 
 logger = logging.getLogger(__name__)
 
@@ -44,7 +48,24 @@ _ERROR_CODES = {
     "BucketAlreadyExists": CephS3UserExistsError,
     "AccessDenied": CephS3AuthenticationError,
     "SignatureDoesNotMatch": CephS3AuthenticationError,
+    "AccountAlreadyExists": CephS3AccountExistsError,
 }
+
+# An RGW account id is "RGW" followed by 17 digits; the gateway refuses any other
+# shape with "account id must be 20 bytes long". Checked before it goes into a
+# query string, like every other identifier this client sends.
+_ACCOUNT_ID_RE = re.compile(r"^RGW[0-9]{17}$")
+
+# Users are listed in pages so an account's members can be found on a cluster of
+# any size; ?list answers "truncated" with a marker past this many entries.
+_USER_LIST_PAGE = 1000
+
+
+def _usage_time(moment: datetime.datetime) -> str:
+    """A usage-log bound as RGW parses it: a UTC "YYYY-MM-DD HH:MM:SS" string."""
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=datetime.timezone.utc)
+    return moment.astimezone(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
 
 class RadosGWClient(BaseS3AdminClient):
@@ -74,7 +95,8 @@ class RadosGWClient(BaseS3AdminClient):
             timeout: Request timeout in seconds
         """
         super().__init__(timeout=timeout, verify_ssl=verify_ssl)
-        self.base_url = endpoint.rstrip("/") + "/" + admin_path.strip("/")
+        self.gateway_url = endpoint.rstrip("/")
+        self.base_url = self.gateway_url + "/" + admin_path.strip("/")
         self._credentials = Credentials(access_key, secret_key)
         self._region = region
         self.session = httpx.Client(
@@ -89,7 +111,7 @@ class RadosGWClient(BaseS3AdminClient):
         """
         return {"Admin Ops URL": self.base_url, "Signing region": self._region}
 
-    def _build_url(self, endpoint: str, params: Optional[dict] = None) -> str:
+    def _build_url(self, endpoint: str, params: dict | None = None) -> str:
         """Compose the signed URL.
 
         Values are percent-encoded rather than form-encoded: a "+" standing in
@@ -103,7 +125,7 @@ class RadosGWClient(BaseS3AdminClient):
         )
         return f"{self.base_url}{endpoint}" + (f"?{query}" if query else "")
 
-    def _auth_headers(self, method: str, url: str, body: Optional[bytes]) -> dict:
+    def _auth_headers(self, method: str, url: str, body: bytes | None) -> dict:
         """Sign the request with SigV4.
 
         S3SigV4Auth rather than the generic SigV4Auth: RGW requires
@@ -124,6 +146,10 @@ class RadosGWClient(BaseS3AdminClient):
             code = str(payload.get("Code", "")).split(":", 1)[0].strip()
 
         message = self._format_error(response)
+        # The account endpoints report an absent account as 404/NoSuchKey, a code
+        # that elsewhere means an absent object, so it is mapped for them alone.
+        if code == "NoSuchKey" and response.request.url.path.endswith("/account"):
+            return CephS3AccountNotFoundError(message)
         return _ERROR_CODES.get(code, CephS3APIError)(message)
 
     # -- users --------------------------------------------------------------
@@ -139,15 +165,15 @@ class RadosGWClient(BaseS3AdminClient):
         try:
             self._request("GET", "/user", params={"list": None, "format": "json"})
         except Exception as e:
-            logger.error("RadosGW admin API connection failed: %s", e)
+            logger.exception("RadosGW admin API connection failed")
             if raise_exception:
-                raise BackendError(f"RadosGW connection failed: {e}")
+                raise BackendError(f"RadosGW connection failed: {e}") from e
             return False
         logger.info("RadosGW admin API connection successful")
         return True
 
     def create_user(
-        self, uid: str, name: str, email: Optional[str] = None, **kwargs: object
+        self, uid: str, name: str, email: str | None = None, **kwargs: object
     ) -> dict:
         """Create an S3 user holding only the key pair Waldur issued.
 
@@ -156,9 +182,11 @@ class RadosGWClient(BaseS3AdminClient):
             name: Display name; RGW answers 400 InvalidArgument without one
             email: User email address
             **kwargs: access_key/secret_key to apply, plus optional max_buckets
-                and default_placement. tenant and default_storage_class are
-                rejected for this flavour at configuration time, so they never
-                arrive here.
+                default_placement and default_storage_class (RGW applies the
+                class only within the placement rule; settings refuse one
+                without the other). account_id makes the user a member of that
+                RGW account, and account_root its root user. A tenant arrives
+                inside the uid, as ``tenant$uid``.
 
         Returns:
             The created user object as RGW reports it.
@@ -184,9 +212,16 @@ class RadosGWClient(BaseS3AdminClient):
         for option, param in (
             ("max_buckets", "max-buckets"),
             ("default_placement", "default-placement"),
+            ("default_storage_class", "default-storage-class"),
         ):
             if kwargs.get(option):
                 params[param] = kwargs[option]
+
+        account_id = kwargs.get("account_id")
+        if account_id:
+            params["account-id"] = self._validate_account_id(str(account_id))
+            if kwargs.get("account_root"):
+                params["account-root"] = "True"
 
         logger.info("Creating S3 user: %s", uid)
         return self._request("PUT", "/user", params=params).json()
@@ -211,6 +246,10 @@ class RadosGWClient(BaseS3AdminClient):
             "default_placement": user.get("default_placement"),
             "default_storage_class": user.get("default_storage_class"),
             "keys": user.get("keys", []),
+            # Empty for a user outside any account; "root" marks an account's
+            # root user, "none" a user created through the IAM API.
+            "account_id": user.get("account_id") or "",
+            "type": user.get("type") or "",
         }
 
     def list_users(self) -> list:
@@ -255,7 +294,7 @@ class RadosGWClient(BaseS3AdminClient):
             raise CephS3APIError(
                 f"Cannot delete S3 user {uid}: it still owns buckets. Empty and "
                 f"remove them first, then retry the termination ({e})"
-            )
+            ) from e
         return True
 
     # -- keys ---------------------------------------------------------------
@@ -277,8 +316,7 @@ class RadosGWClient(BaseS3AdminClient):
 
         Re-sending a known access key rewrites its secret in place — verified
         end to end: the new secret authenticates and the old one is refused.
-        That is what lets a rotation keep a stable access key here, which croit
-        cannot do.
+        That is what lets a rotation keep a stable access key.
         """
         uid = self._validate_uid(uid)
         access_key = self._validate_access_key(access_key)
@@ -290,6 +328,22 @@ class RadosGWClient(BaseS3AdminClient):
                 "uid": uid,
                 "access-key": access_key,
                 "secret-key": secret_key,
+                "format": "json",
+            },
+        )
+
+    def set_user_suspended(self, uid: str, suspended: bool) -> None:
+        """Suspend or reinstate a user.
+
+        A suspended user's keys are refused (UserSuspended) on every request, IAM
+        users of an account included.
+        """
+        self._request(
+            "POST",
+            "/user",
+            params={
+                "uid": self._validate_uid(uid),
+                "suspended": "True" if suspended else "False",
                 "format": "json",
             },
         )
@@ -406,7 +460,261 @@ class RadosGWClient(BaseS3AdminClient):
                     "name": bucket.get("bucket"),
                     # size_actual is the on-disk figure; size is the logical one.
                     "size_bytes": usage.get("size_actual", 0),
+                    "logical_bytes": usage.get("size", 0),
                     "num_objects": usage.get("num_objects", 0),
                 }
             )
         return normalised
+
+    # -- usage log ------------------------------------------------------------
+
+    def get_usage(
+        self, uid: str, start: datetime.datetime, end: datetime.datetime
+    ) -> dict:
+        """Traffic and operations of everything an owner's buckets served in a window.
+
+        Read from the RGW usage log, which the gateway keeps per bucket owner and
+        hour, and only while ``rgw_enable_usage_log`` is on. The owner is a user's
+        uid, or an account's id for everything in an account, whichever user made
+        the request; a root user's uid finds nothing there (measured on 20.2.5).
+
+        Needs the ``usage=read`` cap: without it RGW answers AccessDenied.
+
+        Args:
+            uid: The bucket owner: a (tenant-qualified) uid or an account id.
+            start: Start of the window; the log is hourly, so whole hours count.
+            end: End of the window.
+
+        Returns:
+            ``{"bytes_sent", "bytes_received", "ops", "successful_ops"}`` summed
+            over the window; all zero when the log holds nothing for the owner.
+        """
+        owner = uid if _ACCOUNT_ID_RE.match(uid) else self._validate_uid(uid)
+        try:
+            payload = self._request(
+                "GET",
+                "/usage",
+                params={
+                    "uid": owner,
+                    "start": _usage_time(start),
+                    "end": _usage_time(end),
+                    "show-entries": "False",
+                    "show-summary": "True",
+                    "format": "json",
+                },
+            ).json()
+        except CephS3AuthenticationError as e:
+            raise CephS3AuthenticationError(
+                "RGW refused to read its usage log; the agent's admin user needs the "
+                "'usage=read' cap (radosgw-admin caps add --uid <admin> --caps "
+                f"usage=read): {e}"
+            ) from e
+
+        return self._sum_usage(payload, owner)
+
+    def usage_log_has_entries(
+        self, start: datetime.datetime, end: datetime.datetime
+    ) -> bool:
+        """Whether the usage log holds anything at all, for any owner, in a window.
+
+        An empty log across every owner means it is not being written
+        (``rgw_enable_usage_log`` is off by default) far more often than that
+        nobody used the cluster. RGW reads every owner's entries in the window to
+        answer, so keep the window short.
+        """
+        payload = self._request(
+            "GET",
+            "/usage",
+            params={
+                "start": _usage_time(start),
+                "end": _usage_time(end),
+                "show-entries": "False",
+                "show-summary": "True",
+                "format": "json",
+            },
+        ).json()
+        return bool((payload or {}).get("summary"))
+
+    @staticmethod
+    def _sum_usage(payload: dict, owner: str) -> dict:
+        totals = dict.fromkeys(("bytes_sent", "bytes_received", "ops", "successful_ops"), 0)
+        for summary in (payload or {}).get("summary") or []:
+            if summary.get("user") not in (None, owner):
+                continue
+            total = summary.get("total") or {}
+            for key in totals:
+                totals[key] += int(total.get(key) or 0)
+        return totals
+
+    # -- accounts -----------------------------------------------------------
+    #
+    # Accounts need Ceph 20.2.2 or later. Earlier gateways check GET and DELETE
+    # /admin/account against a cap named "account", which cannot be granted, and
+    # have no account quota endpoint at all -- 19.2.x answers that PUT with 200
+    # and changes nothing. Callers therefore read a quota back after writing it.
+
+    @staticmethod
+    def _validate_account_id(account_id: str) -> str:
+        if not _ACCOUNT_ID_RE.match(account_id):
+            raise CephS3APIError(f"Not an RGW account id: {account_id!r}")
+        return account_id
+
+    @staticmethod
+    def _from_rgw_account(account: dict) -> dict:
+        return {
+            "id": account.get("id"),
+            "name": account.get("name"),
+            "email": account.get("email"),
+            "tenant": account.get("tenant") or "",
+            "quota": RadosGWClient._from_rgw_quota(account.get("quota") or {}),
+            "bucket_quota": RadosGWClient._from_rgw_quota(
+                account.get("bucket_quota") or {}
+            ),
+        }
+
+    def create_account(
+        self, name: str, email: str | None = None, tenant: str = ""
+    ) -> dict:
+        """Create an RGW account; the gateway picks its id.
+
+        A tenanted account holds only users of its tenant, and its buckets live in
+        that tenant's namespace. Measured on 20.2.5: RGW refuses (400) to add an
+        untenanted or other-tenant user to it.
+
+        Raises:
+            CephS3AccountExistsError: when the name or the email is taken.
+        """
+        params: dict[str, Any] = {"name": self._validate_uid(name), "format": "json"}
+        if tenant:
+            params["tenant"] = self._validate_tenant(tenant)
+        if email:
+            params["email"] = email
+        logger.info("Creating RGW account: %s", name)
+        account = self._request("POST", "/account", params=params).json()
+        return self._from_rgw_account(account)
+
+    def get_account(
+        self,
+        account_id: str | None = None,
+        name: str | None = None,
+        tenant: str = "",
+    ) -> dict:
+        """Read one account by id or, failing that, by name within its tenant.
+
+        Raises:
+            CephS3AccountNotFoundError: when no such account exists.
+        """
+        params: dict[str, str]
+        if account_id:
+            params = {"id": self._validate_account_id(account_id)}
+        elif name:
+            params = {"name": self._validate_uid(name)}
+            if tenant:
+                params["tenant"] = self._validate_tenant(tenant)
+        else:
+            msg = "An account is read by id or by name"
+            raise CephS3APIError(msg)
+        account = self._request(
+            "GET", "/account", params={**params, "format": "json"}
+        ).json()
+        return self._from_rgw_account(account)
+
+    def set_account_quota(self, account_id: str, quota: dict, quota_type: str) -> None:
+        """Write the account-wide quota ("account") or its per-bucket one ("bucket").
+
+        Like the user quota, a PUT merges: dimensions left out keep their value.
+        """
+        if quota_type not in ("account", "bucket"):
+            raise CephS3APIError(f"Unknown account quota type: {quota_type!r}")
+        params: dict[str, Any] = {
+            "quota": None,
+            "id": self._validate_account_id(account_id),
+            "quota-type": quota_type,
+            "enabled": "True" if quota.get("enabled", True) else "False",
+            "format": "json",
+        }
+        if quota.get("max_size_bytes") is not None:
+            params["max-size"] = int(quota["max_size_bytes"])
+        if quota.get("max_objects") is not None:
+            params["max-objects"] = int(quota["max_objects"])
+        logger.info(
+            "Setting %s quota for account %s: %s", quota_type, account_id, quota
+        )
+        self._request("PUT", "/account", params=params)
+
+    def delete_account(self, account_id: str) -> None:
+        """Remove an account that has no users left; an absent one is success.
+
+        RGW refuses (409) while any user remains, whatever the users own.
+        """
+        try:
+            self._request(
+                "DELETE",
+                "/account",
+                params={"id": self._validate_account_id(account_id), "format": "json"},
+            )
+        except CephS3AccountNotFoundError:
+            logger.info("RGW account %s already absent", account_id)
+        except CephS3APIError as e:
+            if "BucketNotEmpty" not in str(e):
+                raise
+            # RGW answers ENOTEMPTY, spelled BucketNotEmpty, for anything the
+            # account still holds -- users, buckets, but also IAM roles, groups
+            # and OIDC providers, which Admin Ops cannot list.
+            raise CephS3APIError(
+                f"RGW refused to delete account {account_id}: it still holds "
+                "users, buckets or IAM resources (roles, groups, OIDC providers)"
+            ) from e
+
+    def _iter_user_ids(self) -> Iterator[str]:
+        marker = ""
+        while True:
+            params: dict[str, Any] = {
+                "list": None,
+                "max-entries": _USER_LIST_PAGE,
+                "format": "json",
+            }
+            if marker:
+                params["marker"] = marker
+            page = self._request("GET", "/user", params=params).json()
+            yield from page.get("keys", [])
+            marker = page.get("marker") or ""
+            if not page.get("truncated") or not marker:
+                return
+
+    @staticmethod
+    def _validate_tenant(tenant: str) -> str:
+        if not _TENANT_RE.match(tenant):
+            raise CephS3APIError(f"Not an RGW tenant name: {tenant!r}")
+        return tenant
+
+    def list_account_users(self, account_id: str, tenant: str = "") -> list:
+        """Every user id belonging to the account.
+
+        Admin Ops can neither filter the user listing by account nor list an
+        account's members, so this walks the gateway's user listing. RGW keeps an
+        account's users in the account's tenant, so only uids of that tenant are
+        read -- for a tenanted account, a small slice of the gateway. Users created
+        through the IAM API get a generated uid, which is why membership is read
+        from account_id, not from names.
+        """
+        account_id = self._validate_account_id(account_id)
+        if tenant:
+            self._validate_tenant(tenant)
+        members = []
+        for uid in self._iter_user_ids():
+            if uid.rpartition("$")[0] != tenant:
+                continue
+            try:
+                info = self.get_user_info(uid)
+            except CephS3UserNotFoundError:
+                continue
+            except CephS3APIError:
+                # A uid this client will not address, e.g. one holding "@". It is
+                # not ours -- this plugin never creates one -- and one such user on
+                # the gateway must not make every termination fail.
+                logger.debug("Skipping user %r, which this client cannot address", uid)
+                continue
+            if info.get("account_id") == account_id:
+                members.append(uid)
+        return members

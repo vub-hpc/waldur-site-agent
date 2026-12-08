@@ -15,7 +15,9 @@ offering without any `*_backend` loads without error but is not served: `order_p
 at least one entry under [`backend_components`](#backend-components) to provision limits or
 report usage. Everything else on this page — global settings, event processing, resource
 management, backend-specific `backend_settings`, and the optional component fields — has a
-working default and can be added when you actually need it.
+working default and can be added when you actually need it. An offering with
+[`configuration_source: waldur`](#configuration_source) takes all of this from Waldur and holds only
+how to reach Waldur and its secrets.
 
 Unknown keys are **ignored silently**, at the top level and inside an offering, so a misspelt
 optional setting quietly keeps its default. See [Configuration Validation](configuration-validation.md)
@@ -177,10 +179,11 @@ Generated from the code by `scripts/generate_reference_docs.py`; each key has it
 section below.
 
 <!-- BEGIN GENERATED: offering-settings -->
-<!-- pyml disable-num-lines 27 line-length -->
+<!-- pyml disable-num-lines 30 line-length -->
 | Key | Type | Required | Default | Description |
 |---|---|---|---|---|
 | [`name`](#name) | `str` | yes | — | Human-readable name for the offering |
+| [`configuration_source`](#configuration_source) | `Literal['local', 'waldur']` | no | `local` | Where the offering's configuration comes from: this file (local) or Waldur (waldur), in which case the file holds only how to reach Waldur and secrets |
 | [`waldur_api_url`](#waldur_api_url) | `str` | yes | — | Base URL for the Waldur API endpoint |
 | [`waldur_api_token`](#waldur_api_token) | `str` | no | `""` | Authentication token for Waldur API |
 | [`waldur_offering_uuid`](#waldur_offering_uuid) | `str` | yes | — | UUID of the offering in Waldur |
@@ -203,8 +206,10 @@ section below.
 | [`resource_import_enabled`](#resource_import_enabled) | `bool` | no | `false` | Enable resource import |
 | [`username_reconciliation_enabled`](#username_reconciliation_enabled) | `bool` | no | `false` | Enable periodic username reconciliation from target backend |
 | [`preserve_unmanaged_backend_users`](#preserve_unmanaged_backend_users) | `bool` | no | `false` | If False (default), membership sync removes any backend user who is not on the Waldur resource team. If True, users Waldur has ever known as offering users of this offering (any state, including DELETED and restricted) are removed once they leave the team; accounts Waldur has never seen are kept. Applies to local-username backends; ignored for identity-bridge / federation. |
+| [`release_changes_enabled`](#release_changes_enabled) | `bool` | no | `false` | Carry out release changes of the offering's resources. Takes effect only with an order-processing backend that supports them; the agent then reports the release_changes capability to Waldur, which lets the offering publish releases. |
 | [`verify_ssl`](#verify_ssl) | `bool` | no | `true` | Verify SSL certificates |
 | [`omit_anomalous_usage_components`](#omit_anomalous_usage_components) | `bool` | no | `false` | If False (default), a decreasing component blocks the whole set_usage payload. If True, only the decreasing components are omitted and the rest are still reported. Use True for backends whose meters are independent (e.g. Waldur-to-Waldur). |
+| [`policy_settings`](#policy_settings) | `dict[str, Any]` | no | — | Periodic usage policy of the offering as Waldur describes it; informational, the agent does not apply it |
 <!-- END GENERATED: offering-settings -->
 
 ### Basic Settings
@@ -226,11 +231,112 @@ section below.
 
 - **Type**: String
 - **Required**: Yes, unless OIDC client credentials are configured (see below)
-- **Description**: Token for Waldur API authentication
+- **Description**: Token for Waldur API authentication: the API token of a Waldur user, or a
+  personal access token (`w_…`, see below)
 - **Permissions**: The token user must have **OFFERING.MANAGER** role on the offering specified by
   `waldur_offering_uuid`. This grants the permissions needed for order processing, usage reporting,
   membership sync, and event subscriptions.
 - **Security**: Keep this secret and secure
+
+##### Using a personal access token
+
+A personal access token (PAT) survives the logouts that delete a user's API token, expires on a
+date you choose (up to Waldur's `PAT_MAX_LIFETIME_DAYS`), and can be limited to the permissions the
+agent needs. The agent sends a token
+starting with `w_` as `Authorization: Bearer`; this needs a site agent release that includes
+[#89](https://code.opennodecloud.com/waldur/waldur-site-agent/-/issues/89). Older releases send it
+as `Token` and Waldur answers `401 Invalid token.` STOMP event processing works with a PAT too:
+Waldur uses the PAT as the RabbitMQ password.
+
+**Use the `site_agent` token template** where Waldur offers it (the release that includes
+[waldur-mastermind#1276][mm-1276]): in Homeport, open the offering's Integration → Credentials →
+Actions → **Create agent token**, or use `GET /api/personal-access-tokens/templates/` and
+`template_targets`. The template fills in the scopes below and binds the token to the offering, so
+you do not need to choose them by hand.
+
+[mm-1276]: https://code.opennodecloud.com/waldur/waldur-mastermind/-/issues/1276
+
+A PAT's scopes only narrow what its user may do; they grant nothing on their own. The user still
+needs the **OFFERING.MANAGER** role above, and each scope applies only where that role holds the
+permission. Scopes are checked wherever Waldur checks a permission: on every action that changes
+state, and on the few reads listed below. Other lists and reads are limited by the user's roles and
+the PAT's binding only.
+
+Scopes for order processing, membership sync and usage reporting:
+
+| Scope | Used for |
+|-------|----------|
+| `ORDER.APPROVE` | Approving orders, marking them done or erred |
+| `ORDER.REJECT` | Rejecting orders |
+| `RESOURCE.SET_BACKEND_ID` | Setting the backend ID of orders and resources |
+| `RESOURCE.SET_STATE` | Marking resources OK or erred, setting limits, recording the last sync |
+| `RESOURCE.SET_BACKEND_METADATA` | Setting backend metadata, endpoints and membership sync status |
+| `RESOURCE.SET_USAGE` | Reporting total and per-user usage |
+| `OFFERING.UPDATE_USER` | Offering user state changes and updates, the user attribute config |
+| `OFFERING.MANAGE_AGENT` | Agent identity, STOMP registration, `check_backend_id_uniqueness`, `site_agent_config` |
+
+Waldur releases before [waldur-mastermind#1276][mm-1276] check `OFFERING.UPDATE` instead of
+`OFFERING.MANAGE_AGENT`.
+
+Without `OFFERING.MANAGE_AGENT` the agent cannot register its identity. In polling mode it still processes
+orders, but the offering's agent status in Waldur stops updating. In event mode it opens no STOMP
+connection, so orders and membership changes are picked up only by the periodic reconciliation
+(every 60 minutes by default).
+
+Scopes for optional features:
+
+| Scope | Needed when |
+|-------|-------------|
+| `RESOURCE.MANAGE_API_KEY` | The backend manages resource API keys (for example LiteLLM) |
+| `OFFERING.MANAGE_BACKEND_RESOURCES` | `resource_import_enabled` is on |
+| `OFFERING.UPDATE_COMPONENTS` | Running `waldur_site_load_components` with the PAT |
+| `OFFERING.UPDATE_INTEGRATION` | The backend reads the offering's `secret_options` or `service_attributes` |
+| `SERVICE_PROVIDER.LIST_PROJECTS` | The backend mirrors source project metadata (see the limits below) |
+| `SERVICE_PROVIDER.LIST_KEYS` | The backend resolves SSH keys from resource attributes (see the limits below) |
+| `OFFERING.CREATE` | Before #1276: the token user owns the provider organization instead of managing the offering |
+
+Plugins can call further endpoints (for example the Waldur-to-Waldur and Rancher plugins); check a
+plugin's own documentation for what its token needs.
+
+Without `OFFERING.UPDATE_INTEGRATION` Waldur leaves `secret_options` and `service_attributes` out of
+the offering it returns, without an error. On releases before #1276, `OFFERING.CREATE` replaces
+`OFFERING.UPDATE` for agent identity and STOMP registration when the token user is an organization
+owner; from #1276 on, `OFFERING.MANAGE_AGENT` covers both.
+
+Binding: a binding limits the PAT to the bound entity and what lies below it. Which one works
+depends on where the token user's role is:
+
+- **Leave the PAT unbound** unless you need a binding. This always works: its scopes and the user's
+  roles still limit it.
+- **Bind it to the offering** on a Waldur release that includes [waldur-mastermind#1276][mm-1276]; a
+  `site_agent` template token is bound this way. The binding lets the token read the offering's
+  service provider record, which the agent looks up at startup, and an organization owner's role
+  counts for it too. On earlier releases an offering-bound PAT cannot list the service provider, so
+  the agent stops before processing anything: use one of the options below instead.
+- **Offering manager who also manages the service provider**: from the Waldur release that includes
+  [waldur-mastermind#907](https://code.opennodecloud.com/waldur/waldur-mastermind/-/issues/907),
+  binding the PAT to the service provider works. Creating that binding needs a role on the service
+  provider or its organization that holds one of the requested scopes. On earlier releases such a
+  binding authorises nothing on the provider's offerings.
+- **Owner of the provider organization**, on releases before #1276: leave the PAT unbound. Waldur
+  checks the binding on the organization, where the owner's role is, so a binding on the offering
+  or the service provider is refused on provider actions, and a binding on the organization does not cover resources ordered
+  by other organizations
+  ([waldur-mastermind#919](https://code.opennodecloud.com/waldur/waldur-mastermind/-/issues/919)).
+- A binding on the provider organization reaches **less** than one on its service provider, even
+  though the organization owns the provider: it covers the organization's own offerings and
+  projects, but not resources that other organizations ordered from those offerings.
+
+Limits no PAT scope can lift:
+
+- Reporting SLURM periodic usage policy command results needs a staff user
+  ([waldur-mastermind#917](https://code.opennodecloud.com/waldur/waldur-mastermind/-/issues/917)).
+- `SERVICE_PROVIDER.LIST_KEYS` and `SERVICE_PROVIDER.LIST_PROJECTS` are checked on the service
+  provider or its organization, so an offering manager needs a role there too
+  ([waldur-mastermind#918](https://code.opennodecloud.com/waldur/waldur-mastermind/-/issues/918)).
+  Use an unbound PAT for them: with any binding, including one on the service provider, the
+  provider's project list currently comes back empty. Without them the agent logs a warning and
+  continues without SSH keys or source project metadata.
 
 #### OIDC client credentials: `oidc_token_url`, `oidc_client_id`, `oidc_client_secret`
 
@@ -245,9 +351,19 @@ section below.
   validates the JWT through token introspection (`OIDC_INTROSPECTION_URL`, `OIDC_CLIENT_ID`,
   `OIDC_CLIENT_SECRET` and `OIDC_USER_FIELD` in Waldur's settings); the user it resolves to needs
   the same role as a token user. `global_proxy` and `verify_ssl` also apply to the token request.
-- **Limitation**: OIDC-only offerings cannot use STOMP event processing. RabbitMQ authenticates the
-  STOMP session with the static API token, so `stomp_enabled: true` without `waldur_api_token`
-  fails configuration validation. Use polling mode, or keep a static token for event processing.
+- **Limitation**: OIDC-only offerings cannot use STOMP event processing, so `stomp_enabled: true`
+  without `waldur_api_token` fails configuration validation. Use polling mode, or set a Personal
+  Access Token as `waldur_api_token` for event processing (it takes precedence over the OIDC
+  settings).
+
+  The reason is how the broker password is set. When the agent registers its event queue, Waldur
+  creates a RabbitMQ user for it and sets that user's password to a credential the agent is
+  assumed to hold already: the PAT it called with, or otherwise the account's legacy API token.
+  The registration response does not return the password. The agent then logs in to STOMP with
+  its `waldur_api_token`. An agent that authenticated with an OIDC JWT has no PAT, so the broker
+  password becomes a legacy token it never sees, and the login is refused. The JWT itself cannot
+  serve as the password: RabbitMQ stores a fixed password, set only at registration, while the JWT
+  expires within minutes and the STOMP connection lives for hours and reconnects on its own.
 
 ```yaml
 offerings:
@@ -274,7 +390,8 @@ offerings:
 - **Description**: UUID of the offering in Waldur
 - **Note**: Found in Waldur UI under Integration -> Credentials
 - **Supported offering types**: Waldur accepts an agent identity only for an offering whose type
-  is `Waldur site agent` (`Marketplace.Slurm`), `Script` (`Marketplace.Script`), `Basic`
+  is `Waldur site agent` (`Marketplace.SiteAgent`; Waldur still accepts the former name
+  `Marketplace.Slurm` as input), `Script` (`Marketplace.Script`), `Basic`
   (`Marketplace.Basic`) or `OpenStack tenant` (`OpenStack.Tenant`). Point an agent at any other
   type — a service desk offering, say — and identity registration is refused with a misleading
   `400 Object with uuid=... does not exist`, even though the offering is there. The agent logs a
@@ -282,6 +399,158 @@ offerings:
   [Agent Identity Registration Is Refused](deployment.md#agent-identity-registration-is-refused).
   The set of accepted types is a property of the Waldur server, so it can differ between Waldur
   versions.
+
+### Configuration from Waldur
+
+#### `configuration_source`
+
+- **Type**: `local` or `waldur`
+- **Default**: `local`
+- **Description**: Where the offering's configuration comes from. With `local` (the default and
+  the behaviour of every earlier release) the file holds it all. With `waldur` the agent reads the
+  offering's roles, event settings, agent settings, `backend_settings`, `backend_components` and
+  `policy_settings` from Waldur when it starts, from the agent configuration set on the offering in
+  Waldur, and the file keeps only what the agent needs to reach Waldur and the secrets Waldur never
+  stores.
+
+An offering with `configuration_source: waldur` may hold only these keys in the file:
+
+- `waldur_api_url`, `waldur_offering_uuid`, and `waldur_api_token` or the three `oidc_*` settings;
+- in place of `waldur_offering_uuid`, `waldur_service_provider_uuid` with
+  `waldur_offering_backend_id` or `waldur_offering_backend_id_startswith`, for a block that stands
+  for a group of offerings (see below);
+- `verify_ssl`;
+- `configuration_source`, and optionally `name` (Waldur's offering name otherwise);
+- `backend_settings` holding **secrets only**: the secret settings Waldur lists for the offering,
+  or that its plugins declare secret, at the same paths (for SLURM with LDAP,
+  `ldap.bind_password`).
+
+Any other key, at the offering level or inside `backend_settings`, fails the load with an error
+naming it: a value that looks configured in the file but would be replaced by Waldur's is never
+accepted silently.
+
+```yaml
+timezone: "UTC"
+offerings:
+  - name: "HPC cluster"
+    configuration_source: waldur
+    waldur_api_url: "https://waldur.example.com/api/"
+    waldur_api_token: "<token>"
+    waldur_offering_uuid: "<offering UUID>"
+    backend_settings:
+      ldap:
+        bind_password: "<secret>"
+```
+
+`examples/waldur-site-agent-config-from-waldur.yaml.example` is a complete bootstrap file.
+
+**Every offering of a cluster in one block.** A cluster sold as several offerings (one per
+accounting mode, say `cluster-q`, `cluster-u` and `cluster-m`) does not need a block per offering.
+In place of `waldur_offering_uuid`, a block may name the service provider with
+`waldur_service_provider_uuid` and select its offerings by backend ID, with exactly one of:
+
+- `waldur_offering_backend_id`: the offering whose backend ID is exactly this value;
+- `waldur_offering_backend_id_startswith`: every offering whose backend ID starts with this value.
+
+```yaml
+timezone: "UTC"
+offerings:
+  - name: "HPC cluster"   # names the block in errors; each offering keeps its Waldur name
+    configuration_source: waldur
+    waldur_api_url: "https://waldur.example.com/api/"
+    waldur_api_token: "<token>"
+    waldur_service_provider_uuid: "5e0f6a1b2c3d4e5f8a9b0c1d2e3f4a5b"  # the service provider UUID
+    waldur_offering_backend_id_startswith: "cluster"
+    backend_settings:
+      ldap:
+        bind_password: "<secret>"
+```
+
+At startup the agent calls
+`GET marketplace-service-providers/<uuid>/site_agent_config/?backend_id_startswith=<prefix>` (or
+`?backend_id=<backend ID>`) once and loads one offering per offering Waldur returns, each with its
+own `waldur_offering_uuid` and name from Waldur and the block's credentials, `verify_ssl` and
+secrets. Each is then merged and validated exactly like a single offering. The block's secrets
+apply to every matched offering; offerings that need different secrets go in separate blocks.
+
+A block must use one form: `waldur_offering_uuid`, or `waldur_service_provider_uuid` with one
+selector. A block mixing them, or with neither, fails the load. So does a group that matches no
+offering, a matched offering that another block of the file also configures (on its own or through
+another group), and a required secret missing for any matched offering; the error names the block.
+Offerings added to the group in Waldur are picked up at the next restart.
+
+The service provider endpoint needs a Waldur release that includes
+[waldur-mastermind#1360](https://code.opennodecloud.com/waldur/waldur-mastermind/-/issues/1360);
+an older Waldur answers 404. A `site_agent` template token bound to the matched offerings
+(**OFFERING.MANAGE_AGENT**) can load the group: Waldur returns only the offerings the token may
+read, so a token bound to another cluster's offerings does not see them. A service provider
+manager's token works too.
+
+At startup, for each such offering, the agent calls
+`GET marketplace-provider-offerings/<uuid>/site_agent_config/` with the offering's credentials
+(through `global_proxy`, honouring `verify_ssl`), merges the local secrets into
+`backend_settings`, checks that every secret Waldur lists as required is set and not empty (a
+secret marked *required with parent* only when its block, such as `ldap`, is configured), and then
+validates the result exactly like a local configuration. It logs the offering, the configuration
+`version` Waldur reports and the source.
+
+The token needs **OFFERING.MANAGE_AGENT** on the offering, which a `site_agent` template token
+carries, or permission to update the offering's integration, which **OFFERING.MANAGER** has. Reading
+the configuration with `OFFERING.MANAGE_AGENT` needs a Waldur release that includes
+[waldur-mastermind#1287](https://code.opennodecloud.com/waldur/waldur-mastermind/-/issues/1287)'s
+token fix; with an older Waldur, use the API token of the offering's manager.
+Waldur answers 400 for an offering that is not a site agent offering.
+
+**Failure is loud.** If Waldur is unreachable or answers 400, 401, 403, 404 or any other error, if
+the file holds a key that is not allowed, or if a required secret is missing, the agent stops at
+startup with a non-zero exit status and one error line naming the offering and the cause, for
+example:
+
+```text
+Cannot load the configuration from /etc/waldur/waldur-site-agent-config.yaml: Offering 'HPC cluster'
+(<uuid>): Waldur answered HTTP 403 (the token needs OFFERING.MANAGE_AGENT on the offering, or
+permission to update its integration) for its configuration at https://waldur.example.com/api/marketplace-provider-offerings/<uuid>/site_agent_config/:
+{"detail": "You do not have permission to perform this action."}
+```
+
+There is no cached fallback: an agent that cannot reach Waldur cannot process orders or report
+usage either, and the service manager restarts it.
+
+**Changes apply on restart.** The configuration is read once per process, as the file is. After
+changing the agent configuration in Waldur, restart the agent processes of the offering.
+
+**Drift warning for local offerings.** When the agent starts, each offering with
+`configuration_source: local` is compared with what Waldur would serve for it, best effort. Every
+difference is logged as one warning naming the offering and what differs: per component
+`accounting_type`, `unit_factor`, `unit_factor_reporting` and `limit` (and a component Waldur does
+not have) and per backend role, with both values; per non-secret `backend_settings` key (a key the
+file leaves out counts as its plugin default), by key only — a setting's value is never logged, as
+a plugin may keep a credential under a key it does not mark secret. A Waldur without the endpoint,
+a token without the permission or an unreachable Waldur only produces a debug message; the check
+never stops the agent.
+
+Waldur never decides how the agent reaches it: `waldur_api_url`, `waldur_offering_uuid`, the
+credentials, `verify_ssl` and `configuration_source` are always the local file's, and any of them
+in Waldur's response is dropped with a warning.
+
+**Who controls the agent.** With `configuration_source: waldur`, whoever may change the offering's
+agent configuration in Waldur decides, at the agent's next restart, where it connects, what it runs
+and what access it grants — and therefore where the secrets kept in the local file are sent. For
+example:
+
+- an LDAP `uri` changed in Waldur receives the local `ldap.bind_password`;
+- a token file path (such as SLURM's `rest_api.token_file`) makes the agent read that file on its
+  host and send its content to the configured endpoint;
+- `stomp_ws_host` with `websocket_use_tls: false` receives the agent's API token in plain text.
+
+With a local file, a person copying the generated file sees such a change before the agent acts on
+it; here nobody does. Waldur guards these settings with the **OFFERING.UPDATE_AGENT_CONFIGURATION**
+permission, which by default every role that may update the offering's integration holds:
+organization owners, service provider managers and offering managers. Treat that permission as
+control over the agent host: grant those roles, and any API token carrying the permission, only to
+people you would let edit the agent's configuration file. If that is too broad, keep the offering
+on `configuration_source: local`, or remove the permission from the roles in Waldur that should not
+have it.
 
 ### Backend Configuration
 
@@ -309,7 +578,7 @@ username_management_backend: "base"  # Backend for username management (default 
 **Processing backends** (entry point group `waldur_site_agent.backends`; names as installed by the
 plugins in this repository):
 
-<!-- pyml disable-num-lines 20 line-length -->
+<!-- pyml disable-num-lines 22 line-length -->
 | Name | Plugin package | Purpose |
 | ---- | -------------- | ------- |
 | `slurm` | `waldur-site-agent-slurm` | SLURM accounts, limits, usage |
@@ -318,14 +587,16 @@ plugins in this repository):
 | `waldur` | `waldur-site-agent-waldur` | Waldur-to-Waldur federation |
 | `rancher` | `waldur-site-agent-rancher` | Rancher projects via the Rancher API |
 | `rancher-kc-crd` | `waldur-site-agent-rancher-kc-crd` | Rancher + Keycloak via `ManagedRancherProject` CRDs |
-| `k8s-ut-namespace` | `waldur-site-agent-k8s-ut-namespace` | Kubernetes UT `ManagedNamespace` resources |
+| `k8s-namespace` | `waldur-site-agent-k8s-ut-namespace` | Kubernetes `ManagedNamespace` resources |
+| `k8s-ut-namespace` | `waldur-site-agent-k8s-ut-namespace` | Kubernetes `ManagedNamespace` resources (former name of `k8s-namespace`) |
 | `okd` | `waldur-site-agent-okd` | OKD / OpenShift projects |
 | `opennebula` | `waldur-site-agent-opennebula` | OpenNebula VDCs and VMs |
 | `azure` | `waldur-site-agent-azure` | Azure virtual machines |
 | `digitalocean` | `waldur-site-agent-digitalocean` | DigitalOcean droplets |
 | `harbor` | `waldur-site-agent-harbor` | Harbor registry projects |
+| `gitlab-pipeline` | `waldur-site-agent-gitlab-pipeline` | Any resource a GitLab CI/CD pipeline provisions |
 | `nextcloud` | `waldur-site-agent-nextcloud` | Nextcloud |
-| `ceph_s3`, `croit_usage` | `waldur-site-agent-ceph-s3` | Ceph S3 users and buckets; croit usage reporting |
+| `ceph_s3`, `croit_usage`, `rgw_usage` | `waldur-site-agent-ceph-s3` | Ceph S3 users and buckets; usage reporting from croit or from RGW itself |
 | `litellm`, `litellm-usage` | `waldur-site-agent-litellm` | LiteLLM virtual keys; usage reporting |
 | `envoy`, `envoy-usage` | `waldur-site-agent-envoy-ai-gateway` | Envoy AI Gateway API keys; usage reporting |
 | `cscs-dwdi-compute`, `cscs-dwdi-storage`, `cscs-dwdi-inference` | `waldur-site-agent-cscs-dwdi` | CSCS DWDI usage reporting |
@@ -351,7 +622,8 @@ for <offering>` for it, and `report` stops the whole process with the same error
 - **Type**: Boolean
 - **Default**: `false`
 - **Description**: Enable STOMP-based event processing
-- **Requires**: `waldur_api_token` (OIDC-only offerings cannot authenticate the STOMP session)
+- **Requires**: `waldur_api_token`, preferably a Personal Access Token. OIDC-only offerings cannot
+  authenticate the STOMP session; see [OIDC client credentials](#oidc-client-credentials-oidc_token_url-oidc_client_id-oidc_client_secret)
 
 #### `stomp_membership_sync_enabled`
 
@@ -408,6 +680,19 @@ for <offering>` for it, and `report` stops the whole process with the same error
 - **Default**: `false`
 - **Description**: Whether to expose importable resources to Waldur
 
+#### `release_changes_enabled`
+
+- **Type**: Boolean
+- **Default**: `false`
+- **Description**: Carry out the offering's releases: create a resource on the release its
+  order names and move a resource to another release when Waldur orders a release change.
+  Takes effect only with an order-processing backend that supports release changes
+  (`supports_release_changes`). With both, every processor of the offering reports the
+  `release_changes` capability when it registers, and Waldur lets the offering publish
+  releases; turning the setting off withdraws the capability at the next start. A release
+  order that reaches an agent without both errs instead of completing, and the resource
+  keeps its release.
+
 #### `preserve_unmanaged_backend_users`
 
 - **Type**: Boolean
@@ -425,6 +710,15 @@ for <offering>` for it, and `report` stops the whole process with the same error
   filtered offering-user list for that pass; departed or restricted users
   stay on the backend until the unfiltered list is reachable again, and the
   agent logs which removals were deferred.
+
+#### `policy_settings`
+
+- **Type**: Mapping
+- **Default**: none
+- **Description**: The offering's periodic usage policy as Waldur describes it (`limit_type`,
+  `grace_ratio`, `carryover_enabled`, …). Waldur writes it into the configurations it generates and
+  serves; the agent keeps it on the offering but does not apply it, as the policy is enforced from
+  Waldur.
 
 ## Common Backend Settings
 
@@ -571,7 +865,7 @@ backend_settings:
   passthrough_attributes: []                 # Offering attribute keys forwarded verbatim to B
   fetch_consented_users_only: false          # Only sync users with data-sharing consent
   # Optional: target STOMP for instant async order completion
-  # Requires target_offering_uuid to be a Marketplace.Slurm offering
+  # Requires target_offering_uuid to be a Marketplace.SiteAgent offering
   target_stomp_enabled: false
 ```
 
@@ -1000,9 +1294,13 @@ Validate your configuration:
 # offering's order processing backend (for SLURM: the binaries and `sinfo -V`).
 waldur_site_diagnostics -c /etc/waldur/waldur-site-agent-config.yaml
 
-# Create the offering's components in Waldur from backend_components
+# Create the offering's components in Waldur from backend_components (deprecated)
 waldur_site_load_components -c /etc/waldur/waldur-site-agent-config.yaml
 ```
+
+`waldur_site_load_components` is deprecated: configure the components in Waldur and use
+[`configuration_source: waldur`](#configuration_source) instead. It skips offerings whose
+configuration comes from Waldur, which already has their components.
 
 `waldur_site_diagnostics` is designed to exit 1 when an order processing backend's own diagnostics
 fail or its `cluster_name` does not match the offering's `backend_id` in Waldur. Waldur API errors

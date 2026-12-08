@@ -117,6 +117,8 @@ Every key the plugin reads. Keys not listed here are ignored.
   enforced.
 - `enforce_offering_partitions` (default: `false`) — Create one association per partition of the
   Waldur offering — see [Partitions](#partitions).
+- `hostname` (deprecated) — Ignored; the agent never reads it. Accepted because older offerings
+  carried it in their plugin options, from where Waldur moved it into `backend_settings`.
 - `qos_default` (default: `normal`) — Account QoS when the resource is neither paused nor
   downscaled.
 - `qos_downscaled` (default: unset) — Account QoS while the resource is downscaled.
@@ -319,6 +321,12 @@ backend_settings:
   `MaxTRESMins` (the message's `limit_type`, else the setting above), only the
   TRES that differ from what SLURM holds;
 - `reset_raw_usage: true` — `RawUsage=0`.
+
+A policy whose limit type is `none` sends no `grp_tres_mins`, `max_tres_mins`
+or `grp_tres`, so the agent writes no TRES limit for it. The `GrpTRESMins`
+written when the resource was created or its limits changed stays on the
+account, and `waldur_site_diagnose_slurm_account` expects no limit for such a
+policy.
 
 Nothing else: the agent does not compute thresholds, carryover or decay, and
 does not change QoS on its own. QoS still follows the resource's `paused` /
@@ -745,9 +753,22 @@ sacct --noconvert --truncate --allocations --allusers \
   --starttime=2024-01-01T00:00:00 --endtime=2024-01-31T23:59:59 \
   --accounts=hpc_alloc1 --format=Account,ReqTRES,Elapsed,User
 
-# Termination
+# Termination: pause first (the configured lever), then cancel jobs and remove
+sacctmgr modify account hpc_alloc1 set GrpSubmitJobs=0   # or: set qos=<qos_paused>
 scancel -A hpc_alloc1 -f
+sacctmgr remove user where account=hpc_alloc1
+sacctmgr remove account where name=hpc_alloc1
 ```
+
+Termination pauses the account before it cancels jobs and removes it. slurmdbd
+refuses the removal while it still counts a job as running ("Job(s) active,
+cancel job(s) before remove"); the order then fails and is retried, and the
+pause keeps the account closed to new jobs until then. On offerings with
+`supports_pausing`, Waldur keeps a resource paused from its project's or its own
+end date until it is terminated, so the next status sync does not lift it. With `qos_management.skip_qos_swap: true` or QoS
+enforcement the pause is `GrpSubmitJobs=0`, which leaves the QoS of queued jobs
+alone; otherwise it swaps the account to `qos_paused`, and without either lever
+the account is not paused.
 
 ## Testing
 

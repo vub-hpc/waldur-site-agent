@@ -7,12 +7,15 @@ based on actual SLURM plugin usage patterns and the periodic limits functionalit
 from __future__ import annotations
 
 from enum import Enum
-from typing import Literal, Optional
+from typing import Literal
 
 from pydantic import ConfigDict, Field, model_validator
 
 from waldur_site_agent.common.plugin_schemas import (
+    SECRET,
+    SENSITIVE,
     HomedirSettingsSchema,
+    NonEmptyStr,
     PluginBackendSettingsSchema,
     PluginComponentSchema,
 )
@@ -98,12 +101,14 @@ class PeriodicLimitsConfig(PluginBackendSettingsSchema):
 
     enabled: bool = Field(default=False, description="Enable periodic limits functionality")
 
-    emulator_mode: Optional[bool] = Field(
-        default=False, description="Use SLURM emulator for testing"
+    emulator_mode: bool | None = Field(
+        default=False, description="Use SLURM emulator for testing", json_schema_extra=SENSITIVE
     )
-    emulator_base_url: Optional[str] = Field(default=None, description="SLURM emulator API URL")
+    emulator_base_url: str | None = Field(
+        default=None, description="SLURM emulator API URL", json_schema_extra=SENSITIVE
+    )
 
-    limit_type: Optional[SlurmLimitType] = Field(
+    limit_type: SlurmLimitType | None = Field(
         default=SlurmLimitType.GRP_TRES_MINS,
         description="Fallback SLURM limit type when the STOMP payload omits it",
     )
@@ -115,27 +120,28 @@ class QosManagementConfig(PluginBackendSettingsSchema):
     model_config = ConfigDict(extra="allow")
 
     enabled: bool = Field(default=False, description="Enable per-account QoS creation")
-    flags: Optional[str] = Field(
+    flags: str | None = Field(
         default="DenyOnLimit,NoDecay",
         description="QoS flags (e.g., 'DenyOnLimit,NoDecay')",
     )
-    grp_tres: Optional[str] = Field(
+    grp_tres: str | None = Field(
         default=None,
         description="Group TRES limits for the QoS (e.g., 'cpu=25600,node=100')",
     )
-    max_jobs: Optional[int] = Field(default=None, description="Maximum concurrent jobs per QoS")
-    max_submit: Optional[int] = Field(default=None, description="Maximum submitted jobs per QoS")
-    max_wall: Optional[str] = Field(
+    max_jobs: int | None = Field(default=None, description="Maximum concurrent jobs per QoS")
+    max_submit: int | None = Field(default=None, description="Maximum submitted jobs per QoS")
+    max_wall: str | None = Field(
         default=None,
         description="Maximum wall time (minutes or D-HH:MM:SS)",
     )
-    min_tres_per_job: Optional[str] = Field(
+    min_tres_per_job: str | None = Field(
         default=None,
         description="Minimum TRES per job (e.g., 'gres/gpu=1')",
     )
-    additional_qos: Optional[list[str]] = Field(
+    additional_qos: list[str] | None = Field(
         default=None,
         description="Additional QoS names to attach to accounts (e.g., ['2cpu-single-host'])",
+        json_schema_extra=SENSITIVE,
     )
     skip_qos_swap: bool = Field(
         default=False,
@@ -165,15 +171,17 @@ class LustreQuotaConfig(PluginBackendSettingsSchema):
     # silently leaving project IDs on the raw GID. The backend reads no other keys.
     model_config = ConfigDict(extra="forbid")
 
-    mount_point: str = Field(default="/valhalla", description="Lustre mount point")
-    block_softlimit: Optional[int] = Field(
+    mount_point: str = Field(
+        default="/valhalla", description="Lustre mount point", json_schema_extra=SENSITIVE
+    )
+    block_softlimit: int | None = Field(
         default=None, description="Block soft limit in kilobytes"
     )
-    block_hardlimit: Optional[int] = Field(
+    block_hardlimit: int | None = Field(
         default=None, description="Block hard limit in kilobytes"
     )
-    inode_softlimit: Optional[int] = Field(default=None, description="Inode soft limit")
-    inode_hardlimit: Optional[int] = Field(default=None, description="Inode hard limit")
+    inode_softlimit: int | None = Field(default=None, description="Inode soft limit")
+    inode_hardlimit: int | None = Field(default=None, description="Inode hard limit")
     project_id_offset: int = Field(
         default=0,
         ge=0,
@@ -188,28 +196,135 @@ class LustreQuotaConfig(PluginBackendSettingsSchema):
 
 
 class ProjectDirectoryConfig(PluginBackendSettingsSchema):
-    """Project directory creation and quota configuration."""
+    """Project directory creation and quota configuration.
 
-    model_config = ConfigDict(extra="allow")
+    Strict: every key the backend reads is declared, and they decide what the
+    agent creates, chowns and chmods as root.
+    """
 
-    enabled: bool = Field(default=False, description="Enable project directory creation")
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = Field(
+        default=False, description="Enable project directory creation", json_schema_extra=SENSITIVE
+    )
     base_path: str = Field(
         default="/valhalla/projects",
         description="Base path for project directories",
+        json_schema_extra=SENSITIVE,
     )
-    owner: str = Field(default="nobody", description="Owner of the project directory")
-    permissions: str = Field(default="770", description="Directory permissions (octal)")
-    set_gid: bool = Field(default=True, description="Set the setgid bit on the directory")
-    set_acl: bool = Field(default=True, description="Set POSIX ACLs for the project group")
-    lustre_quota: Optional[LustreQuotaConfig] = Field(
+    owner: str = Field(
+        default="nobody", description="Owner of the project directory", json_schema_extra=SENSITIVE
+    )
+    permissions: str = Field(
+        default="770", description="Directory permissions (octal)", json_schema_extra=SENSITIVE
+    )
+    set_gid: bool = Field(
+        default=True, description="Set the setgid bit on the directory", json_schema_extra=SENSITIVE
+    )
+    set_acl: bool = Field(
+        default=True,
+        description="Set POSIX ACLs for the project group",
+        json_schema_extra=SENSITIVE,
+    )
+    group_owner_source: str = Field(
+        default="project_id",
+        description=(
+            "Group the directory is given to: 'project_id' (the resource's backend id) or "
+            "anything else to use group_name"
+        ),
+        json_schema_extra=SENSITIVE,
+    )
+    group_name: str | None = Field(
+        default=None,
+        description=(
+            "Group the directory is given to when group_owner_source is not "
+            "'project_id' (default: the resource's backend id)"
+        ),
+        json_schema_extra=SENSITIVE,
+    )
+    lustre_quota: LustreQuotaConfig | None = Field(
         default=None, description="Lustre quota settings"
     )
 
 
-class SlurmRestApiConfig(PluginBackendSettingsSchema):
-    """slurmrestd connection settings (used when ``execution_mode`` is ``rest``)."""
+class SlurmLdapSettings(PluginBackendSettingsSchema):
+    """The ``ldap`` block the SLURM backend hands to ``LdapClient``.
+
+    Declared so the catalogue marks its endpoint and secret; the keys are those
+    ``waldur_site_agent_ldap_client.LdapClient`` reads. Open, as the client is
+    shared with the ldap plugins, which take further keys.
+    """
 
     model_config = ConfigDict(extra="allow")
+
+    uri: str = Field(
+        ...,
+        description="LDAP server URI (e.g. 'ldap://ldap.example.com')",
+        json_schema_extra=SENSITIVE,
+    )
+    bind_dn: str = Field(..., description="DN to bind as", json_schema_extra=SENSITIVE)
+    bind_password: str = Field(..., description="Password for bind_dn", json_schema_extra=SECRET)
+    base_dn: str = Field(..., description="Base DN of the directory", json_schema_extra=SENSITIVE)
+    use_starttls: bool | None = Field(
+        default=False,
+        description="Upgrade an ldap:// connection to TLS before the bind; ignored for ldaps://",
+        json_schema_extra=SENSITIVE,
+    )
+    people_ou: str = Field(
+        default="ou=People", description="OU of user entries", json_schema_extra=SENSITIVE
+    )
+    groups_ou: str = Field(
+        default="ou=Groups", description="OU of group entries", json_schema_extra=SENSITIVE
+    )
+    uid_range_start: int = Field(
+        default=10000, description="First UID to allocate", json_schema_extra=SENSITIVE
+    )
+    uid_range_end: int = Field(
+        default=65000, description="Last UID to allocate", json_schema_extra=SENSITIVE
+    )
+    gid_range_start: int = Field(
+        default=10000, description="First GID to allocate", json_schema_extra=SENSITIVE
+    )
+    gid_range_end: int = Field(
+        default=65000, description="Last GID to allocate", json_schema_extra=SENSITIVE
+    )
+    default_login_shell: str = Field(
+        default="/bin/bash", description="Login shell of new users", json_schema_extra=SENSITIVE
+    )
+    default_home_base: str = Field(
+        default="/home",
+        description="Base of new users' home directories",
+        json_schema_extra=SENSITIVE,
+    )
+    user_object_classes: list[str] | None = Field(
+        default=None, description="Object classes of user entries"
+    )
+    user_group_object_classes: list[str] | None = Field(
+        default=None, description="Object classes of personal group entries"
+    )
+    project_group_object_classes: list[str] | None = Field(
+        default=None, description="Object classes of project group entries"
+    )
+    personal_groups: bool | None = Field(
+        default=True, description="Create a personal group per user"
+    )
+    waldur_username_attribute: str | None = Field(
+        default=None, description="Attribute holding the Waldur username"
+    )
+    empty_group_member_dn: str | None = Field(
+        default=None,
+        description="Placeholder member of empty groups (default cn=nobody,<base_dn>)",
+        json_schema_extra=SENSITIVE,
+    )
+
+
+class SlurmRestApiConfig(PluginBackendSettingsSchema):
+    """slurmrestd connection settings (used when ``execution_mode`` is ``rest``).
+
+    Strict: every key the REST client reads is declared.
+    """
+
+    model_config = ConfigDict(extra="forbid")
 
     url: str = Field(
         ...,
@@ -217,6 +332,7 @@ class SlurmRestApiConfig(PluginBackendSettingsSchema):
             "slurmrestd endpoint: 'http(s)://host:port' or 'unix:///path/to/socket'. "
             "slurmrestd speaks plain HTTP — use https only via a TLS-terminating proxy."
         ),
+        json_schema_extra=SENSITIVE,
     )
     api_version: str = Field(
         default="v0.0.43",
@@ -225,22 +341,26 @@ class SlurmRestApiConfig(PluginBackendSettingsSchema):
     username: str = Field(
         ...,
         description="User the agent authenticates as (sent in X-SLURM-USER-NAME)",
+        json_schema_extra=SENSITIVE,
     )
-    token_file: Optional[str] = Field(
+    token_file: str | None = Field(
         default=None,
         description=(
             "Path to a file with the JWT token. Re-read on HTTP 401, so an "
             "external rotator (e.g. cron running 'scontrol token') keeps the "
             "agent working without restarts."
         ),
+        json_schema_extra=SENSITIVE,
     )
-    token_env: Optional[str] = Field(
+    token_env: str | None = Field(
         default=None,
         description="Name of an environment variable holding the JWT token",
+        json_schema_extra=SENSITIVE,
     )
     verify_ssl: bool = Field(
         default=True,
         description="Verify TLS certificates (for https endpoints behind a proxy)",
+        json_schema_extra=SENSITIVE,
     )
     timeout: int = Field(default=30, description="HTTP request timeout in seconds")
 
@@ -284,7 +404,7 @@ class SlurmBackendSettingsSchema(HomedirSettingsSchema):
     allocation_prefix: str = Field(..., description="Prefix for allocation account names")
 
     # Optional: flat hierarchy with a single parent account
-    parent_account: Optional[str] = Field(
+    parent_account: str | None = Field(
         default=None,
         description=(
             "Parent account for new project accounts. "
@@ -294,7 +414,7 @@ class SlurmBackendSettingsSchema(HomedirSettingsSchema):
     )
 
     # Optional: scope sacctmgr/sacct commands and REST payloads to one cluster
-    cluster_name: Optional[str] = Field(
+    cluster_name: str | None = Field(
         default=None,
         description=(
             "SLURM cluster name to scope operations to. "
@@ -310,8 +430,18 @@ class SlurmBackendSettingsSchema(HomedirSettingsSchema):
             "'rest' (slurmrestd REST API, including usage reporting; only RawUsage "
             "resets still run sacctmgr — see docs/slurm-rest-api-design.md)"
         ),
+        json_schema_extra=SENSITIVE,
     )
-    rest_api: Optional[SlurmRestApiConfig] = Field(
+    slurm_bin_path: NonEmptyStr | None = Field(
+        default="/usr/bin",
+        description=(
+            "Directory the SLURM binaries (sacctmgr, sacct, scontrol, ...) are run from; "
+            "in 'rest' mode, the RawUsage resets that still run sacctmgr. "
+            "null runs them from $PATH"
+        ),
+        json_schema_extra=SENSITIVE,
+    )
+    rest_api: SlurmRestApiConfig | None = Field(
         default=None,
         description="slurmrestd connection settings, required when execution_mode is 'rest'",
     )
@@ -326,16 +456,48 @@ class SlurmBackendSettingsSchema(HomedirSettingsSchema):
         ),
     )
 
+    hostname: str | None = Field(
+        default=None,
+        description=(
+            "Deprecated and ignored: the agent never reads it. Accepted so that "
+            "configurations moved from an offering's plugin options validate"
+        ),
+    )
+    root_account: str | None = Field(
+        default=None,
+        description=(
+            "Account the top tier of the default hierarchy is created under "
+            "(default: default_account, then 'root')"
+        ),
+    )
+    enforce_offering_partitions: bool = Field(
+        default=False,
+        description=(
+            "Thread the offering's partitions into user associations; when false "
+            "they are informational only"
+        ),
+    )
+    ldap: SlurmLdapSettings | None = Field(
+        default=None,
+        description=(
+            "LDAP directory for project groups and their GIDs (needs the "
+            "waldur-site-agent-slurm[ldap] extra)"
+        ),
+    )
+
     # Optional: default partition for user associations
-    default_partition: Optional[str] = Field(
+    default_partition: str | None = Field(
         default=None,
         description="Partition to assign to user-account associations (e.g., 'cn', 'common')",
+        json_schema_extra=SENSITIVE,
     )
 
     # QoS management (used by backend.py)
-    qos_default: Optional[str] = Field(default="normal", description="Default QoS for accounts")
-    qos_downscaled: Optional[str] = Field(default=None, description="QoS for downscaled accounts")
-    qos_paused: Optional[str] = Field(default=None, description="QoS for paused accounts")
+    qos_default: str | None = Field(
+        default="normal", description="Default QoS for accounts", json_schema_extra=SENSITIVE
+    )
+    qos_downscaled: str | None = Field(default=None, description="QoS for downscaled accounts")
+    qos_paused: str | None = Field(default=None, description="QoS for paused accounts")
 
     # Opt-in gate for QoS enforcement. Off by default: enforcement never
     # activates — regardless of any offering's plugin_options.enforce_qos —
@@ -359,7 +521,7 @@ class SlurmBackendSettingsSchema(HomedirSettingsSchema):
     # When enforcing, the agent grants the selected QoS on the user association
     # (QosLevel/DefaultQOS) and uses an orthogonal pause lever (GrpSubmitJobs)
     # instead of the account-QoS overwrite, so pausing never clobbers the grant.
-    enforce_offering_qos: Optional[bool] = Field(
+    enforce_offering_qos: bool | None = Field(
         default=None,
         description=(
             "Override for per-offering QoS enforcement, applied only when "
@@ -370,17 +532,17 @@ class SlurmBackendSettingsSchema(HomedirSettingsSchema):
     )
 
     # Per-account QoS management (optional, for EFP-style deployments)
-    qos_management: Optional[QosManagementConfig] = Field(
+    qos_management: QosManagementConfig | None = Field(
         default=None, description="Per-account QoS creation and management"
     )
 
     # Project directory management (optional, for sites with shared project storage)
-    project_directory: Optional[ProjectDirectoryConfig] = Field(
+    project_directory: ProjectDirectoryConfig | None = Field(
         default=None, description="Project directory creation and quota settings"
     )
 
     # Periodic limits configuration (nested object)
-    periodic_limits: Optional[PeriodicLimitsConfig] = Field(
+    periodic_limits: PeriodicLimitsConfig | None = Field(
         default=None, description="Periodic limits configuration"
     )
 

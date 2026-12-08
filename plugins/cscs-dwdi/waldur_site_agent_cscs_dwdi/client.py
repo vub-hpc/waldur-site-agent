@@ -2,7 +2,7 @@
 
 import logging
 from datetime import date, datetime, timedelta, timezone
-from typing import Any, Optional
+from typing import Any
 
 import httpx
 
@@ -22,9 +22,9 @@ class CSCSDWDIClient:
         api_url: str,
         client_id: str,
         client_secret: str,
-        oidc_token_url: Optional[str] = None,
-        oidc_scope: Optional[str] = None,
-        socks_proxy: Optional[str] = None,
+        oidc_token_url: str | None = None,
+        oidc_scope: str | None = None,
+        socks_proxy: str | None = None,
     ) -> None:
         """Initialize CSCS-DWDI client.
 
@@ -42,8 +42,8 @@ class CSCSDWDIClient:
         self.oidc_token_url = oidc_token_url
         self.oidc_scope = oidc_scope or "openid"
         self.socks_proxy = socks_proxy
-        self._token: Optional[str] = None
-        self._token_expires_at: Optional[datetime] = None
+        self._token: str | None = None
+        self._token_expires_at: datetime | None = None
 
     def _get_auth_token(self) -> str:
         """Get or refresh OIDC authentication token.
@@ -83,7 +83,11 @@ class CSCSDWDIClient:
         Raises:
             httpx.HTTPError: If token acquisition fails
         """
-        logger.debug("Acquiring new OIDC token from %s", self.oidc_token_url)
+        token_url = self.oidc_token_url
+        if not token_url:
+            msg = "OIDC authentication failed: cscs_dwdi_oidc_token_url not configured."
+            raise ValueError(msg)
+        logger.debug("Acquiring new OIDC token from %s", token_url)
 
         token_data = {
             "grant_type": "client_credentials",
@@ -104,7 +108,7 @@ class CSCSDWDIClient:
             logger.debug("Using SOCKS proxy for token acquisition: %s", self.socks_proxy)
 
         with httpx.Client(**client_args) as client:
-            response = client.post(self.oidc_token_url, data=token_data, headers=headers)
+            response = client.post(token_url, data=token_data, headers=headers)
             response.raise_for_status()
             token_response = response.json()
 
@@ -132,7 +136,7 @@ class CSCSDWDIClient:
         accounts: list[str],
         from_date: date,
         to_date: date,
-        clusters: Optional[list[str]] = None,
+        clusters: list[str] | None = None,
     ) -> dict[str, Any]:
         """Get usage data for multiple accounts for a month range.
 
@@ -194,7 +198,7 @@ class CSCSDWDIClient:
         accounts: list[str],
         from_date: date,
         to_date: date,
-        clusters: Optional[list[str]] = None,
+        clusters: list[str] | None = None,
     ) -> dict[str, Any]:
         """Get usage data for multiple accounts for a day range.
 

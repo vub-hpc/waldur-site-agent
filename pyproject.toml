@@ -1,9 +1,9 @@
 [project]
 name = "waldur-site-agent"
-version = "1.0.8rc12"
+version = "1.0.8rc19"
 description = "Agent for integrating service provider's site with Waldur Mastermind."
 authors = [{ name = "OpenNode Team", email = "info@opennodecloud.com" }]
-requires-python = ">=3.9.2, <4.0"
+requires-python = ">=3.10, <4"
 readme = "README.md"
 license = "MIT"
 classifiers = [
@@ -20,10 +20,9 @@ dependencies = [
     "stomp-py>=8.2.0,<9",
     # SOCKS proxies for the STOMP WebSocket (websocket-client uses python-socks).
     "python-socks>=2.4,<3",
-    "importlib-metadata>=8.7.0 ; python_full_version == '3.9.*'",
     "pydantic>=2.0.0",
     "structlog>=25.4.0",
-    "waldur-api-client==8.1.3rc23.dev20261010084617",
+    "waldur-api-client==8.1.5rc9.dev20261207173140",
 ]
 
 [project.urls]
@@ -40,6 +39,7 @@ waldur_sync_offering_users = "waldur_site_agent.common.utils:sync_offering_users
 waldur_sync_resource_limits = "waldur_site_agent.common.utils:sync_resource_limits"
 waldur_site_test_order = "waldur_site_agent.testing.cli:main"
 waldur_site_load_historical_usage = "waldur_site_agent.common.historical_usage_loader:main"
+waldur_site_report = "waldur_site_agent.polling_processing.agent_report:cli"
 waldur_site_export_plugin_catalogue = "waldur_site_agent.common.plugin_catalogue:main"
 
 [dependency-groups]
@@ -56,6 +56,7 @@ dev = [
 
     "jinja2>=3.0.0,<4.0",
     "aiosmtpd>=1.4.6",
+    "tomli>=2.0.0; python_version < '3.11'",
 ]
 
 [tool.hatch.metadata]
@@ -85,6 +86,7 @@ markdown.help = "Run markdown checks"
 
 [tool.ruff]
 exclude = ["ci/override.conf.py"]
+target-version = "py310"
 lint.extend-select = ["UP"]
 lint.select = ["ALL"]
 lint.ignore = [
@@ -115,8 +117,7 @@ lint.ignore = [
   "PLR0915",
   "PLR0912",
   "B012",
-  "TRY300",
-  "FA102"
+  "TRY300"
 ] # These rules are ignored
 lint.extend-ignore = [
   "COM812",
@@ -161,9 +162,6 @@ convention = "google"
 [tool.ruff.lint.isort]
 known-first-party = []
 
-[tool.ruff.lint.pyupgrade]
-keep-runtime-typing = true
-
 [tool.pytest.ini_options]
 addopts = "--cov=waldur_site_agent/"
 markers = [
@@ -180,3 +178,17 @@ members = [
 [tool.mypy]
 explicit_package_bases = true
 exclude = ["ci/"]
+
+# The mypy hook installs waldur-api-client (same pin as above) for its STOMP
+# message types, which type the event handlers. The REST half of the client is
+# ~2,300 generated modules and stays untyped (skipped), as it was before.
+[[tool.mypy.overrides]]
+module = "waldur_api_client.*"
+follow_imports = "skip"
+
+# A missing module must fail, not silently become Any: that would turn the
+# handlers' contract check off without a single error.
+[[tool.mypy.overrides]]
+module = "waldur_api_client.stomp_messages"
+follow_imports = "normal"
+ignore_missing_imports = false

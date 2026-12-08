@@ -6,20 +6,14 @@ Pydantic models for validating plugin-specific configuration fields.
 
 from __future__ import annotations
 
-import sys
-from typing import Any, Optional
+from importlib.metadata import entry_points
+from typing import Annotated, Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from pydantic.fields import FieldInfo
 
 from waldur_site_agent.backend import logger
 from waldur_site_agent.backend.quota import HomedirQuotaConfig
-
-if sys.version_info >= (3, 10):
-    from importlib.metadata import entry_points
-else:
-    from importlib_metadata import entry_points
-
 
 # Pass as ``json_schema_extra`` on every settings field that holds a credential:
 # ``Field(..., description="...", json_schema_extra=SECRET)``. Parsing is unchanged;
@@ -28,10 +22,36 @@ else:
 SECRET: dict[str, Any] = {"secret": True}
 
 
+# Pass as ``json_schema_extra`` on every non-secret settings field that decides
+# - where the agent connects, and so where its credentials go (URLs, hosts,
+#   ports, endpoints, proxies, TLS verification, kubeconfig contexts);
+# - what it reads, writes, runs or installs, on its own host (file and directory
+#   paths, binary paths, the execution mode, ownership and modes it sets as root,
+#   templates it renders) or on customers' machines (cloud-init user data, SSH
+#   keys, firewall rules, VM templates);
+# - what access it grants (roles and role maps, groups and group templates, DNs
+#   and OUs it writes under, UID/GID ranges, how users are matched, partitions).
+# The marker reaches the JSON Schema as ``"sensitive": true``; the plugin
+# catalogue lists these settings so Waldur can limit who may change them. A
+# secret is marked ``SECRET`` only, never both.
+SENSITIVE: dict[str, Any] = {"sensitive": True}
+
+# A string that may not be empty, for settings where "" would silently mean
+# something else than the value being unset (no TLS verification, binaries
+# looked up on $PATH). Usable inside Optional[...] and Union[bool, ...].
+NonEmptyStr = Annotated[str, Field(min_length=1)]
+
+
 def is_secret_field(field_info: FieldInfo) -> bool:
     """Return True when a pydantic field carries the ``SECRET`` marker."""
     extra = field_info.json_schema_extra
     return isinstance(extra, dict) and extra.get("secret") is True
+
+
+def is_sensitive_field(field_info: FieldInfo) -> bool:
+    """Return True when a pydantic field carries the ``SENSITIVE`` marker."""
+    extra = field_info.json_schema_extra
+    return isinstance(extra, dict) and extra.get("sensitive") is True
 
 
 class TargetComponentConfig(BaseModel):
@@ -79,69 +99,72 @@ class CommonBackendSettingsSchema(PluginBackendSettingsSchema):
     being reported as unknown keys.
     """
 
-    customer_prefix: Optional[str] = Field(
+    customer_prefix: str | None = Field(
         default=None, description="Prefix for customer-level backend ids"
     )
-    project_prefix: Optional[str] = Field(
+    project_prefix: str | None = Field(
         default=None, description="Prefix for project-level backend ids"
     )
-    allocation_prefix: Optional[str] = Field(
+    allocation_prefix: str | None = Field(
         default=None, description="Prefix for resource (allocation) backend ids"
     )
-    default_account: Optional[str] = Field(
+    default_account: str | None = Field(
         default=None, description="Account new user associations are created under"
     )
-    soft_delete: Optional[bool] = Field(
+    soft_delete: bool | None = Field(
         default=None,
         description="On termination, keep the backend resource and only remove its users",
     )
-    check_backend_id_uniqueness: Optional[bool] = Field(
+    check_backend_id_uniqueness: bool | None = Field(
         default=None, description="Check a new backend id against the offering's history"
     )
-    check_all_offerings: Optional[bool] = Field(
+    check_all_offerings: bool | None = Field(
         default=None,
         description="Check backend id uniqueness against every offering, not only this one",
     )
-    backend_id_max_retries: Optional[int] = Field(
+    backend_id_max_retries: int | None = Field(
         default=None, ge=1, description="Attempts to find a unique backend id (default 50)"
     )
-    periodic_limits: Optional[dict[str, Any]] = Field(
+    periodic_limits: dict[str, Any] | None = Field(
         default=None, description="Periodic limits subscription (event mode)"
     )
 
 
-class HomedirSettingsSchema(PluginBackendSettingsSchema):
+class HomedirSettingsSchema(CommonBackendSettingsSchema):
     """Backend settings for POSIX home directory management.
 
     These settings are consumed by core code — ``BaseBackend.create_user_homedirs``
     and the standalone ``create_homedirs_for_offering_users`` command — so they
     live here rather than in any one plugin. Any backend that declares
     ``supports_user_homedirs`` should inherit this schema so its configuration
-    validates the same way.
+    validates the same way. It extends ``CommonBackendSettingsSchema``: such a
+    backend reads the core settings every backend does.
     """
 
-    enable_user_homedir_account_creation: Optional[bool] = Field(
-        default=True, description="Create home directories for users"
+    enable_user_homedir_account_creation: bool | None = Field(
+        default=True, description="Create home directories for users", json_schema_extra=SENSITIVE
     )
-    default_homedir_umask: Optional[str] = Field(
-        default="0077", description="Umask for created home directories"
+    default_homedir_umask: str | None = Field(
+        default="0077", description="Umask for created home directories",
+        json_schema_extra=SENSITIVE,
     )
-    homedir_base_path: Optional[str] = Field(
+    homedir_base_path: str | None = Field(
         default=None,
         description=(
             "Base path for user home directories (e.g. '/cephfs/home'). "
             "When set, quota is applied to {homedir_base_path}/{username}. "
             "When unset, the path is looked up from the system passwd database."
         ),
+        json_schema_extra=SENSITIVE,
     )
-    homedir_quota: Optional[HomedirQuotaConfig] = Field(
+    homedir_quota: HomedirQuotaConfig | None = Field(
         default=None,
         description="Filesystem quota settings for user home directories",
     )
 
     @field_validator("default_homedir_umask")
     @classmethod
-    def validate_umask(cls, v: Optional[str]) -> Optional[str]:
+    def validate_umask(cls, v: str | None) -> str | None:
         """Validate that umask is a valid octal permission."""
 
         def _raise_umask_error(value: str) -> None:

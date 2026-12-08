@@ -10,20 +10,20 @@ The ``resource_type`` is read from ``backend_settings`` and determines
 which code paths are taken during create, delete, and usage reporting.
 """
 
+import contextlib
 import logging
-import os
 import secrets
-from typing import Any, Optional
+from pathlib import Path
+from typing import Any
 from uuid import UUID
 
 import yaml
 from waldur_api_client.models.resource import Resource as WaldurResource
-
 from waldur_site_agent.backend.backends import BaseBackend
 from waldur_site_agent.backend.exceptions import BackendError, UserNotProvisionedError
 from waldur_site_agent.backend.structures import BackendResourceInfo
 
-from .client import OpenNebulaClient
+from waldur_site_agent_opennebula.client import OpenNebulaClient
 
 logger = logging.getLogger(__name__)
 
@@ -103,18 +103,20 @@ class OpenNebulaBackend(BaseBackend):
         )
 
         # Stores network config between _pre_create_resource and _create_backend_resource
-        self._pending_network_config: Optional[dict[str, Any]] = None
+        self._pending_network_config: dict[str, Any] | None = None
         # Stores network metadata after creation for get_resource_metadata
         self._resource_network_metadata: dict[str, dict[str, Any]] = {}
         # Stores VM creation context between _pre_create_resource and _create_backend_resource
-        self._pending_vm_config: Optional[dict[str, Any]] = None
+        self._pending_vm_config: dict[str, Any] | None = None
         # Stores current waldur_resource for use in _create_vdc_resource
-        self._current_waldur_resource: Optional[WaldurResource] = None
+        self._current_waldur_resource: WaldurResource | None = None
 
         # Initialize Keycloak client if configured
         self.keycloak_client = None
         if backend_settings.get("keycloak_enabled", False):
-            from waldur_site_agent_keycloak_client import KeycloakClient
+            from waldur_site_agent_keycloak_client import (  # noqa: PLC0415  tests patch it at its source module
+                KeycloakClient,
+            )
 
             keycloak_settings = backend_settings.get("keycloak", {})
             try:
@@ -145,7 +147,8 @@ class OpenNebulaBackend(BaseBackend):
             keycloak_ok = self.keycloak_client.ping()
             if not keycloak_ok:
                 if raise_exception:
-                    raise BackendError("Failed to ping Keycloak")
+                    msg = "Failed to ping Keycloak"
+                    raise BackendError(msg)
                 return False
 
         return True
@@ -173,8 +176,8 @@ class OpenNebulaBackend(BaseBackend):
     @staticmethod
     def _build_network_config(
         waldur_resource: WaldurResource,
-        backend_settings: Optional[dict[str, Any]] = None,
-    ) -> Optional[dict[str, Any]]:
+        backend_settings: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
         """Build network configuration from Waldur resource.
 
         Reads infrastructure config from offering_plugin_options (Waldur side)
@@ -259,7 +262,7 @@ class OpenNebulaBackend(BaseBackend):
     def _pre_create_resource(
         self,
         waldur_resource: WaldurResource,
-        user_context: Optional[dict] = None,
+        user_context: dict | None = None,
     ) -> None:
         """Prepare creation context based on resource_type.
 
@@ -341,7 +344,7 @@ class OpenNebulaBackend(BaseBackend):
     def _build_vm_config(
         self,
         waldur_resource: WaldurResource,
-        user_context: Optional[dict] = None,
+        user_context: dict | None = None,
     ) -> dict[str, Any]:
         """Extract VM creation parameters from Waldur resource attributes.
 
@@ -404,10 +407,11 @@ class OpenNebulaBackend(BaseBackend):
         template_id = int(template_id_raw) if template_id_raw is not None else None
 
         if not plan_quotas:
-            raise BackendError(
+            msg = (
                 "VM creation requires a plan with fixed-component quantities "
                 "(vcpu, vm_ram, vm_disk). No plan quotas found on resource."
             )
+            raise BackendError(msg)
 
         # Plan quotas are expressed in the component's measured unit (e.g. GB for
         # vm_ram/vm_disk); multiply by the component unit_factor to get the
@@ -427,14 +431,14 @@ class OpenNebulaBackend(BaseBackend):
         }
 
         if config["template_id"] is None:
-            raise BackendError(
-                "VM creation requires 'template_id' in resource attributes"
-            )
+            msg = "VM creation requires 'template_id' in resource attributes"
+            raise BackendError(msg)
         if not config["parent_backend_id"]:
-            raise BackendError(
+            msg = (
                 "VM creation requires 'parent_backend_id' in resource attributes "
                 "or 'parent_vdc_backend_id' in offering plugin_options"
             )
+            raise BackendError(msg)
 
         # Inference mode: a model turns this into a vLLM VM that boots the engine
         # template with the chosen model attached as an extra disk. The model may
@@ -513,7 +517,7 @@ class OpenNebulaBackend(BaseBackend):
         resource_backend_id: str,
         resource_name: str,
         resource_organization: str,
-        resource_parent_name: Optional[str] = None,
+        resource_parent_name: str | None = None,
     ) -> bool:
         """Create a VDC resource.
 
@@ -539,7 +543,7 @@ class OpenNebulaBackend(BaseBackend):
         resource_backend_id: str,
         resource_name: str,
         resource_organization: str,
-        resource_parent_name: Optional[str] = None,
+        resource_parent_name: str | None = None,
     ) -> bool:
         """Create a VDC with optional networking and Keycloak SAML integration."""
         if self.client.get_resource(resource_backend_id) is None:
@@ -564,7 +568,7 @@ class OpenNebulaBackend(BaseBackend):
                 try:
                     slug = self._get_resource_slug(self._current_waldur_resource)
                     vdc_resource = self.client._get_vdc_by_name(resource_backend_id)
-                    vdc_id: Optional[int] = (
+                    vdc_id: int | None = (
                         getattr(vdc_resource, "ID", None) if vdc_resource else None
                     )
 
@@ -597,9 +601,8 @@ class OpenNebulaBackend(BaseBackend):
         Returns the numeric OpenNebula VM ID.
         """
         if self._pending_vm_config is None:
-            raise BackendError(
-                "VM config not set — _pre_create_resource must be called first"
-            )
+            msg = "VM config not set — _pre_create_resource must be called first"
+            raise BackendError(msg)
 
         vm_id = self.client.create_vm(
             template_id=self._pending_vm_config["template_id"],
@@ -633,7 +636,7 @@ class OpenNebulaBackend(BaseBackend):
 
     @staticmethod
     def _build_inference_endpoint_metadata(
-        ip_address: Optional[str], vm_config: dict[str, Any]
+        ip_address: str | None, vm_config: dict[str, Any]
     ) -> dict[str, Any]:
         """Build OpenAI-compatible endpoint metadata for an inference VM.
 
@@ -675,7 +678,7 @@ class OpenNebulaBackend(BaseBackend):
         self,
         waldur_resource: WaldurResource,
         resource_backend_id: str,
-        user_context: Optional[dict] = None,
+        user_context: dict | None = None,
     ) -> BackendResourceInfo:
         """Override for VM mode: use the numeric VM ID as backend_id."""
         if self.resource_type != "vm":
@@ -708,7 +711,7 @@ class OpenNebulaBackend(BaseBackend):
         self,
         resource: BackendResourceInfo,
         waldur_resource: WaldurResource,
-        user_context: Optional[dict] = None,
+        user_context: dict | None = None,
     ) -> None:
         """Post-creation actions.
 
@@ -1009,13 +1012,11 @@ class OpenNebulaBackend(BaseBackend):
 
             # Fetch existing children of this parent to avoid name collisions
             existing_children: dict[str, str] = {}
-            try:
+            with contextlib.suppress(Exception):
                 children = self.keycloak_client.keycloak_admin.get_group_children(
                     parent_group_id
                 )
                 existing_children = {c["name"]: c["id"] for c in children}
-            except Exception:
-                pass
 
             # Create child groups per role
             role_groups: dict[str, str] = {}
@@ -1043,8 +1044,8 @@ class OpenNebulaBackend(BaseBackend):
 
             return role_groups
 
-        except Exception as e:
-            logger.error("Failed to create Keycloak groups for VDC %s: %s", slug, e)
+        except Exception:
+            logger.exception("Failed to create Keycloak groups for VDC %s", slug)
             return {}
 
     def _create_one_keycloak_groups(
@@ -1114,12 +1115,11 @@ class OpenNebulaBackend(BaseBackend):
                     group_id,
                     kc_group_path,
                 )
-            except BackendError as e:
-                logger.error(
-                    "Failed to create ONE group '%s' for role '%s': %s",
+            except BackendError:
+                logger.exception(
+                    "Failed to create ONE group '%s' for role '%s'",
                     one_group_name,
                     role_name,
-                    e,
                 )
 
         return saml_mappings
@@ -1131,9 +1131,9 @@ class OpenNebulaBackend(BaseBackend):
         Creates the file if it does not exist.
         """
         existing: dict[str, int] = {}
-        if os.path.exists(self.saml_mapping_file):
+        if Path(self.saml_mapping_file).exists():
             try:
-                with open(self.saml_mapping_file) as fh:
+                with Path(self.saml_mapping_file).open() as fh:
                     loaded = yaml.safe_load(fh)
                     if isinstance(loaded, dict):
                         existing = loaded
@@ -1145,25 +1145,25 @@ class OpenNebulaBackend(BaseBackend):
         try:
             # Atomic write via temp file + rename
             tmp_path = self.saml_mapping_file + ".tmp"
-            with open(tmp_path, "w") as fh:
+            with Path(tmp_path).open("w") as fh:
                 yaml.safe_dump(existing, fh, default_flow_style=False)
-            os.replace(tmp_path, self.saml_mapping_file)
+            Path(tmp_path).replace(self.saml_mapping_file)
             logger.info(
                 "Updated SAML mapping file %s with %d entries",
                 self.saml_mapping_file,
                 len(new_mappings),
             )
-        except Exception as e:
-            logger.error("Failed to write SAML mapping file: %s", e)
+        except Exception:
+            logger.exception("Failed to write SAML mapping file")
 
     def _remove_saml_mapping_entries(self, slug: str) -> None:
         """Remove SAML mapping entries for a VDC from the mapping file."""
-        if not os.path.exists(self.saml_mapping_file):
+        if not Path(self.saml_mapping_file).exists():
             return
 
         prefix = f"/vdc_{slug}/"
         try:
-            with open(self.saml_mapping_file) as fh:
+            with Path(self.saml_mapping_file).open() as fh:
                 loaded = yaml.safe_load(fh)
                 if not isinstance(loaded, dict):
                     return
@@ -1173,9 +1173,9 @@ class OpenNebulaBackend(BaseBackend):
                 return  # Nothing to remove
 
             tmp_path = self.saml_mapping_file + ".tmp"
-            with open(tmp_path, "w") as fh:
+            with Path(tmp_path).open("w") as fh:
                 yaml.safe_dump(filtered, fh, default_flow_style=False)
-            os.replace(tmp_path, self.saml_mapping_file)
+            Path(tmp_path).replace(self.saml_mapping_file)
             logger.info("Removed SAML mapping entries for slug '%s'", slug)
         except Exception as e:
             logger.warning("Failed to clean SAML mapping file: %s", e)
@@ -1219,14 +1219,14 @@ class OpenNebulaBackend(BaseBackend):
             try:
                 group = self.client._get_group_by_name(one_group_name)
                 if group:
-                    self.client._delete_group(getattr(group, "ID"))
+                    self.client._delete_group(group.ID)
                     logger.info("Deleted ONE group '%s'", one_group_name)
             except BackendError as e:
                 logger.warning("Failed to delete ONE group '%s': %s", one_group_name, e)
 
     def _find_vdc_role_group(
         self, slug: str, role_name: str
-    ) -> Optional[dict]:
+    ) -> dict | None:
         """Find a Keycloak role group under the VDC parent group.
 
         Looks up the parent group ``vdc_{slug}`` and then searches its
@@ -1274,9 +1274,8 @@ class OpenNebulaBackend(BaseBackend):
             BackendError: If Keycloak is not enabled or user not found.
         """
         if not self.keycloak_client:
-            raise BackendError(
-                "Cannot add user: Keycloak integration is not enabled"
-            )
+            msg = "Cannot add user: Keycloak integration is not enabled"
+            raise BackendError(msg)
 
         role = kwargs.get("role", self.default_user_role)
         slug = self._get_resource_slug(waldur_resource)
@@ -1288,7 +1287,7 @@ class OpenNebulaBackend(BaseBackend):
             keycloak_user = self.keycloak_client.find_user(username)
             if not keycloak_user:
                 # Not signed in yet: retried next pass, not a backend failure.
-                raise UserNotProvisionedError(
+                raise UserNotProvisionedError(  # noqa: TRY301  re-raised by the except BackendError below
                     f"User '{username}' not found in Keycloak (no first sign-in yet)"
                 )
 
@@ -1304,7 +1303,7 @@ class OpenNebulaBackend(BaseBackend):
                 )
                 kc_groups = self._create_keycloak_groups(waldur_resource)
                 if role not in kc_groups:
-                    raise BackendError(
+                    raise BackendError(  # noqa: TRY301  re-raised by the except BackendError below
                         f"Failed to create Keycloak group for role '{role}'"
                     )
                 group = {"id": kc_groups[role]}
@@ -1321,7 +1320,7 @@ class OpenNebulaBackend(BaseBackend):
         except BackendError:
             raise
         except Exception as e:
-            logger.error("Failed to add user %s to VDC %s: %s", username, slug, e)
+            logger.exception("Failed to add user %s to VDC %s", username, slug)
             raise BackendError(f"Failed to add user {username}: {e}") from e
 
     def remove_user(
@@ -1343,9 +1342,8 @@ class OpenNebulaBackend(BaseBackend):
         del kwargs
 
         if not self.keycloak_client:
-            raise BackendError(
-                "Cannot remove user: Keycloak integration is not enabled"
-            )
+            msg = "Cannot remove user: Keycloak integration is not enabled"
+            raise BackendError(msg)
 
         slug = self._get_resource_slug(waldur_resource)
 
@@ -1382,7 +1380,7 @@ class OpenNebulaBackend(BaseBackend):
         except BackendError:
             raise
         except Exception as e:
-            logger.error("Failed to remove user %s from VDC %s: %s", username, slug, e)
+            logger.exception("Failed to remove user %s from VDC %s", username, slug)
             raise BackendError(f"Failed to remove user {username}: {e}") from e
 
     def downscale_resource(self, resource_backend_id: str) -> bool:

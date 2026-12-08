@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-from typing import Optional
 
 import httpx
 
@@ -22,7 +21,7 @@ class EnvoyUsageClient:
     """Reads per-client_id token usage from the usage warehouse."""
 
     def __init__(
-        self, api_url: str, api_token: Optional[str] = None, timeout: float = DEFAULT_TIMEOUT
+        self, api_url: str, api_token: str | None = None, timeout: float = DEFAULT_TIMEOUT
     ) -> None:
         """Initialize the client.
 
@@ -55,8 +54,12 @@ class EnvoyUsageClient:
 
         Months are ``YYYY-MM``. Each row is ``{client_id, input_tokens, output_tokens, ...}``.
         """
-        params: list[tuple[str, str]] = [("from", from_month), ("to", to_month)]
-        params.extend(("client_id", client_id) for client_id in client_ids)
+        # A tuple, not a list: httpx's list type is invariant in the value type.
+        params = (
+            ("from", from_month),
+            ("to", to_month),
+            *(("client_id", client_id) for client_id in client_ids),
+        )
         try:
             with httpx.Client(timeout=self.timeout) as client:
                 response = client.get(

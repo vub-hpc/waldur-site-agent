@@ -14,13 +14,13 @@ automatically detected and loaded via Python entry points.
 """
 
 import argparse
-import sys
 import threading
 import time
 import traceback
 from http import HTTPStatus
+from importlib.metadata import entry_points, version
 from pathlib import Path
-from typing import Optional, Union, cast
+from typing import cast
 from uuid import UUID
 
 import httpx
@@ -46,6 +46,7 @@ from waldur_api_client.api.marketplace_provider_offerings import (
     marketplace_provider_offerings_update_offering_component,
 )
 from waldur_api_client.api.marketplace_provider_resources import (
+    marketplace_provider_resources_list,
     marketplace_provider_resources_set_as_erred,
     marketplace_provider_resources_set_limits,
 )
@@ -55,7 +56,6 @@ from waldur_api_client.api.marketplace_resource_api_keys import (
     marketplace_resource_api_keys_set_erred,
     marketplace_resource_api_keys_set_key,
 )
-from waldur_api_client.api.marketplace_resources import marketplace_resources_list
 from waldur_api_client.api.users import users_me_retrieve
 from waldur_api_client.api.version import version_retrieve
 from waldur_api_client.errors import UnexpectedStatus
@@ -118,17 +118,11 @@ from waldur_site_agent.backend.backends import (
 from waldur_site_agent.backend.exceptions import BackendError
 from waldur_site_agent.common import (
     WALDUR_SITE_AGENT_VERSION,
+    configuration_source,
     static_token_prefix,
     structures,
 )
 from waldur_site_agent.common.log_shipper import LogShipper
-
-# Handle different Python versions
-if sys.version_info >= (3, 10):
-    from importlib.metadata import entry_points, version
-else:
-    from importlib_metadata import entry_points, version
-
 
 BACKENDS: dict[str, tuple[type[BaseBackend], str, str]] = {
     entry_point.name: (
@@ -226,12 +220,12 @@ DEFAULT_OIDC_TIMEOUT = 30
 def get_client(
     api_url: str,
     access_token: str,
-    agent_header: Optional[str] = None,
+    agent_header: str | None = None,
     verify_ssl: bool = True,
-    proxy: Optional[str] = None,
-    token_prefix: Optional[str] = None,
+    proxy: str | None = None,
+    token_prefix: str | None = None,
     timeout: float = DEFAULT_CLIENT_TIMEOUT,
-    auth: Optional[httpx.Auth] = None,
+    auth: httpx.Auth | None = None,
 ) -> AuthenticatedClient:
     """Create an authenticated Waldur API client.
 
@@ -292,7 +286,7 @@ def fetch_oidc_token(
     client_id: str,
     client_secret: str,
     verify_ssl: bool = True,
-    proxy: Optional[str] = None,
+    proxy: str | None = None,
     timeout: float = DEFAULT_OIDC_TIMEOUT,
 ) -> str:
     """Fetch (and cache) a JWT access token via the OIDC client_credentials grant.
@@ -364,7 +358,7 @@ class OfferingAuth(httpx.Auth):
     def __init__(
         self,
         offering: structures.Offering,
-        proxy: Optional[str] = None,
+        proxy: str | None = None,
         timeout: float = DEFAULT_OIDC_TIMEOUT,
     ) -> None:
         """Remember the offering whose credentials authorize requests."""
@@ -395,9 +389,9 @@ class OfferingAuth(httpx.Auth):
 
 def get_client_for_offering(
     offering: structures.Offering,
-    agent_header: Optional[str] = None,
-    proxy: Optional[str] = None,
-    timeout: Optional[float] = None,
+    agent_header: str | None = None,
+    proxy: str | None = None,
+    timeout: float | None = None,
 ) -> AuthenticatedClient:
     """Create an authenticated Waldur API client from an Offering configuration.
 
@@ -419,7 +413,7 @@ def get_client_for_offering(
     """
     # httpx rejects proxy="" outright, so an unset proxy must become None.
     proxy = proxy or offering.global_proxy or None
-    auth: Optional[OfferingAuth] = None
+    auth: OfferingAuth | None = None
     if offering.waldur_api_token:
         token = offering.waldur_api_token
         token_prefix = static_token_prefix(token)
@@ -521,10 +515,12 @@ def load_configuration(
     with Path(config_file_path).open(encoding="UTF-8") as stream:
         raw_config = yaml.safe_load(stream)
 
+    user_agent = f"waldur-site-agent-{user_agent_suffix}/{WALDUR_SITE_AGENT_VERSION}"
     try:
-        # Parse and validate the configuration using Pydantic
+        # Parse and validate the configuration using Pydantic; offerings with
+        # configuration_source: waldur are read from Waldur here.
         root_config = structures.RootConfiguration(**raw_config)
-        configuration = root_config.to_agent_configuration()
+        configuration = root_config.to_agent_configuration(user_agent=user_agent)
 
         # Handle Sentry configuration - initialize if DSN is provided
         if configuration.sentry_dsn:
@@ -565,9 +561,7 @@ def load_configuration(
 
     # Set version and user agent for all configurations
     configuration.waldur_site_agent_version = WALDUR_SITE_AGENT_VERSION
-    configuration.waldur_user_agent = (
-        f"waldur-site-agent-{user_agent_suffix}/{WALDUR_SITE_AGENT_VERSION}"
-    )
+    configuration.waldur_user_agent = user_agent
     configuration.config_file_path = config_file_path
 
     # Configure logger with the specified log level
@@ -578,6 +572,23 @@ def load_configuration(
         _add_apm_logging_handler()
 
     return configuration
+
+
+def add_config_file_argument(parser: argparse.ArgumentParser) -> None:
+    """Add the shared ``-c`` / ``--config-file`` option.
+
+    The agent and the one-shot commands take the provider settings from the
+    same flag, with the same default path.
+    """
+    parser.add_argument(
+        "--config-file",
+        "-c",
+        help="Path to the config file with provider settings; "
+        "default is waldur-site-agent-config.yaml",
+        dest="config_file_path",
+        default="waldur-site-agent-config.yaml",
+        required=False,
+    )
 
 
 def init_configuration() -> structures.WaldurAgentConfiguration:
@@ -606,15 +617,7 @@ def init_configuration() -> structures.WaldurAgentConfiguration:
         default="order_process",
     )
 
-    parser.add_argument(
-        "--config-file",
-        "-c",
-        help="Path to the config file with provider settings;"
-        "default is waldur-site-agent-config.yaml",
-        dest="config_file_path",
-        default="waldur-site-agent-config.yaml",
-        required=False,
-    )
+    add_config_file_argument(parser)
 
     cli_args = parser.parse_args()
     config_file_path = cli_args.config_file_path
@@ -626,7 +629,13 @@ def init_configuration() -> structures.WaldurAgentConfiguration:
     logger.info("Using %s as a config source", config_file_path)
 
     # Load base configuration with mode-specific user agent
-    configuration = load_configuration(config_file_path, user_agent_suffix=agent_mode)
+    try:
+        configuration = load_configuration(config_file_path, user_agent_suffix=agent_mode)
+    except configuration_source.ConfigurationSourceError as exc:
+        # Expected operator errors (Waldur unreachable, a forbidden local key, a
+        # missing secret): one readable line and a non-zero exit, not a traceback.
+        logger.error("Cannot load the configuration from %s: %s", config_file_path, exc)
+        raise SystemExit(1) from exc
 
     # Add CLI-specific configuration
     configuration.waldur_site_agent_mode = agent_mode
@@ -700,7 +709,7 @@ def get_backend_for_offering(
 
 def get_backend_class_for_offering(
     offering: structures.Offering, backend_type_key: str = "order_processing_backend"
-) -> Optional[type[BaseBackend]]:
+) -> type[BaseBackend] | None:
     """Resolve the backend class for an offering without instantiating it.
 
     Class-level capability flags can be read from the class alone. Constructing
@@ -784,7 +793,19 @@ def load_offering_components() -> None:
     Used during initial setup or when component definitions change.
     """
     configuration = init_configuration()
+    logger.warning(
+        "waldur_site_load_components is deprecated and will be removed: configure the "
+        "offering's components in Waldur and set configuration_source: waldur on the "
+        "offering so the agent reads them from there (see docs/configuration.md)"
+    )
     for offering in configuration.waldur_offerings:
+        if offering.configuration_source == configuration_source.SOURCE_WALDUR:
+            logger.info(
+                "Skipping %s offering: its configuration comes from Waldur, "
+                "which already has its components",
+                offering.name,
+            )
+            continue
         logger.info("Processing %s offering", offering.name)
         waldur_rest_client = get_client_for_offering(
             offering, configuration.waldur_user_agent, configuration.global_proxy
@@ -827,7 +848,7 @@ def extend_backend_components(
         logger.info("Loading %s", missing_component_type)
         remote_component_info = remote_components[missing_component_type]
         # Handle potential Unset values from remote component info
-        limit: Union[float, None] = (
+        limit: float | None = (
             float(cast("int", remote_component_info.limit_amount))
             if (
                 remote_component_info.limit_amount is not UNSET
@@ -906,8 +927,8 @@ def _build_component_kwargs(component_info: dict) -> dict:
 
 
 def _get_limit_period_enum(
-    value: Union[BlankEnum, LimitPeriodEnum, None, Unset],
-) -> Optional[LimitPeriodEnum]:
+    value: BlankEnum | LimitPeriodEnum | None | Unset,
+) -> LimitPeriodEnum | None:
     """Convert API/client limit period values to LimitPeriodEnum when set."""
     if value is UNSET or value is None:
         return None
@@ -1342,7 +1363,7 @@ RELEASE_OFFERING_USER_FIELDS: list[OfferingUserFieldEnum] = [
 
 def get_release_capable_username_backend(
     offering: structures.Offering,
-) -> Optional[AbstractUsernameManagementBackend]:
+) -> AbstractUsernameManagementBackend | None:
     """The offering's username backend, if it implements ``release_users``.
 
     The default on the abstract base is a no-op, so for a backend that leaves it
@@ -1870,7 +1891,7 @@ def sync_resource_limits() -> None:
         waldur_rest_client = get_client_for_offering(
             offering, configuration.waldur_user_agent, configuration.global_proxy
         )
-        resources = marketplace_resources_list.sync_all(
+        resources = marketplace_provider_resources_list.sync_all(
             client=waldur_rest_client,
             offering_uuid=[offering.uuid],
             state=[ResourceState.OK, ResourceState.ERRED],
@@ -2005,7 +2026,7 @@ def provision_resource_api_keys(
     resource_uuid: str,
     resource_backend_id: str,
     backend,  # noqa: ANN001 - BaseBackend would be a circular import
-    count: Optional[int] = None,
+    count: int | None = None,
 ) -> None:
     """Generate keys in the backend and report each to Waldur (encrypted).
 
@@ -2052,7 +2073,7 @@ def provision_resource_api_keys(
 
 def _known_client_ids(
     waldur_rest_client: AuthenticatedClient, resource_uuid: str
-) -> Optional[list[str]]:
+) -> list[str] | None:
     """List every client_id Waldur holds for a resource, or None if it cannot.
 
     Feeds the backend's orphan pruning. None means "unknown", which the backends
@@ -2085,7 +2106,7 @@ def _known_client_ids(
     return client_ids or None
 
 
-def _set_key_body(result: Union[str, dict]) -> ResourceApiKeySetKeyRequest:
+def _set_key_body(result: str | dict) -> ResourceApiKeySetKeyRequest:
     """Build the report body from whichever shape the backend returned.
 
     A backend whose public identifier rotates with the secret (an S3 access key)
@@ -2116,9 +2137,9 @@ def rotate_resource_api_key(
     client_id: str,
     backend,  # noqa: ANN001
     resource_backend_id: str,
-    resource_uuid: Optional[str] = None,
+    resource_uuid: str | None = None,
     expose_backend_error_details: bool = True,
-    key_settings: Optional[dict] = None,
+    key_settings: dict | None = None,
 ) -> bool:
     """Rotate one key in the backend, then report the new value to Waldur.
 

@@ -1,9 +1,8 @@
 """Custom exceptions for the Ceph S3 plugin.
 
-Named for Ceph rather than croit because both flavours raise them: the croit
-management API and RadosGW Admin Ops report the same conditions, only with
-different status codes and payloads. The one exception that stays croit-named is
-the graph error, which is a croit concept with no Ceph equivalent.
+Named for Ceph: RadosGW Admin Ops raises them, and croit's statistics client
+raises the transport ones. The one croit-named exception is the graph error, a
+croit concept with no Ceph equivalent.
 """
 
 
@@ -25,6 +24,14 @@ class CephS3UserNotFoundError(CephS3Error):
 
 class CephS3UserExistsError(CephS3Error):
     """S3 user already exists, or the access key belongs to another user."""
+
+
+class CephS3AccountNotFoundError(CephS3Error):
+    """RGW account does not exist."""
+
+
+class CephS3AccountExistsError(CephS3Error):
+    """An RGW account with that name, id or email already exists."""
 
 
 class CroitS3GraphNotFoundError(CephS3Error):

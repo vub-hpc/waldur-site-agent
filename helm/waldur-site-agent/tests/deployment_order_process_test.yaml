@@ -59,15 +59,14 @@ tests:
           path: spec.template.spec.containers[0].name
           value: order-process
 
-  - it: should set replicas from values
+  - it: should refuse more than one replica
     template: templates/deployment-order-process.yaml
     set:
       agents.orderProcess.enabled: true
       agents.orderProcess.replicas: 2
     asserts:
-      - equal:
-          path: spec.replicas
-          value: 2
+      - failedTemplate:
+          errorPattern: "agents.orderProcess.replicas is 2"
 
   - it: should use correct selector labels
     template: templates/deployment-order-process.yaml

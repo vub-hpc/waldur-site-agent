@@ -2,7 +2,6 @@
 
 import json
 import threading
-from typing import Optional
 from uuid import UUID
 
 import stomp
@@ -30,6 +29,18 @@ from waldur_api_client.models.agent_service import AgentService
 from waldur_api_client.models.slurm_command_result_request import (
     SlurmCommandResultRequest,
 )
+from waldur_api_client.stomp_messages import (
+    AccountMessage,
+    ApiKeyCommandMessage,
+    BackendResourceRequestMessage,
+    OfferingResourcesSyncMessage,
+    OfferingUserEvent,
+    OrderEvent,
+    PeriodicLimitsMessage,
+    ProjectGroupMessage,
+    ResourceEvent,
+    UserRoleEvent,
+)
 from waldur_api_client.types import UNSET
 
 from waldur_site_agent.backend import logger
@@ -40,25 +51,13 @@ from waldur_site_agent.backend.backends import (
 from waldur_site_agent.common import agent_identity_management, resource_api_keys, structures
 from waldur_site_agent.common import processors as common_processors
 from waldur_site_agent.common import utils as common_utils
-from waldur_site_agent.event_processing.structures import (
-    AccountMessage,
-    ApiKeyCommandMessage,
-    BackendResourceRequestMessage,
-    OfferingResourcesSyncMessage,
-    OfferingUserMessage,
-    OrderMessage,
-    PeriodicLimitsMessage,
-    ProjectGroupMessage,
-    ResourceMessage,
-    UserRoleMessage,
-)
 
 
 def register_event_process_service(
     offering: structures.Offering,
     waldur_rest_client: AuthenticatedClient,
     observable_object: ObservableObjectTypeEnum,
-) -> Optional[AgentService]:
+) -> AgentService | None:
     """A shortcut for initialization of the event_process service.
 
     Called at the top of every message handler, before the work the message
@@ -159,7 +158,7 @@ def on_order_message_stomp(
     expose_backend_error_details: bool = True,
 ) -> None:
     """Order-processing handler for STOMP message event."""
-    message: OrderMessage = json.loads(frame.body)
+    message: OrderEvent = json.loads(frame.body)
     logger.info("Processing order message: %s (offering: %s)", message, offering.name)
     order_uuid = message["order_uuid"]
     order_state = message.get("order_state", "")
@@ -231,7 +230,7 @@ def on_user_role_message_stomp(
     expose_backend_error_details: bool = True,
 ) -> None:
     """Membership sync handler for STOMP message event."""
-    message: UserRoleMessage = json.loads(frame.body)
+    message: UserRoleEvent = json.loads(frame.body)
     logger.info("Received message: %s on topic %s", message, frame.headers.get("destination"))
     user_uuid = message.get("user_uuid")
     # Bound before the try: the except block logs them, and a failure earlier in
@@ -320,7 +319,7 @@ def on_resource_message_stomp(
     expose_backend_error_details: bool = True,
 ) -> None:
     """Resource update handler for STOMP message event."""
-    message: ResourceMessage = json.loads(frame.body)
+    message: ResourceEvent = json.loads(frame.body)
     resource_uuid = message["resource_uuid"]
 
     try:
@@ -485,7 +484,8 @@ def on_account_message_stomp(
     back to the legacy queue-name suffix for any message without object_type.
     """
     message: AccountMessage = json.loads(frame.body)
-    account_type_raw = message.get("object_type")
+    # Widened to str: the legacy fallback below reads it from the queue name.
+    account_type_raw: str | None = message.get("object_type")
     if account_type_raw is None:
         # Legacy per-object-type queue: derive from the queue name suffix.
         # TODO: drop once no Mastermind still serves per-type subscription queues.
@@ -677,13 +677,13 @@ def on_offering_user_message_stomp(
     expose_backend_error_details: bool = True,  # noqa: ARG001
 ) -> None:
     """Offering user event handler for STOMP."""
-    message: OfferingUserMessage = json.loads(frame.body)
+    message: OfferingUserEvent = json.loads(frame.body)
     logger.info("Received offering user message: %s", message)
     _process_offering_user_message(message, offering, user_agent)
 
 
 def _process_offering_user_message(
-    message: OfferingUserMessage,
+    message: OfferingUserEvent,
     offering: structures.Offering,
     user_agent: str,
 ) -> None:
@@ -855,7 +855,7 @@ def process_offering_user_deletions(
     if not offering_users:
         return
     resource_backend = None
-    resource_report: Optional[dict] = None
+    resource_report: dict | None = None
     if offering.membership_sync_backend:
         try:
             resource_backend, _ = common_utils.get_backend_for_offering(
@@ -925,7 +925,7 @@ def _resolve_user_cuid(
     waldur_rest_client: AuthenticatedClient,
     user_uuid: str,
     offering_uuid: str,
-) -> Optional[str]:
+) -> str | None:
     """Look up the CUID (user_username) for a user from their offering user record.
 
     The STOMP ``username_set`` message carries the offering_user_username
@@ -956,7 +956,7 @@ def _add_user_to_resources(
     username: str,
     resource_backend_ids: list,
     waldur_rest_client: AuthenticatedClient,
-    user_cuid: Optional[str] = None,
+    user_cuid: str | None = None,
 ) -> None:
     """Add a user to backend resources identified by their backend IDs.
 
@@ -986,6 +986,11 @@ def _add_user_to_resources(
                 ResourceFieldEnum.UUID,
                 ResourceFieldEnum.BACKEND_ID,
                 ResourceFieldEnum.RESTRICT_MEMBER_ACCESS,
+                # Backends that size a member's access from the resource (the
+                # Nextcloud personal mode sets each member's quota) need these.
+                ResourceFieldEnum.LIMITS,
+                ResourceFieldEnum.PAUSED,
+                ResourceFieldEnum.DOWNSCALED,
             ],
         )
 
@@ -1042,7 +1047,7 @@ def on_project_group_message_stomp(
 def schedule_project_group_reconcile(
     offering: structures.Offering,
     user_agent: str,
-    delay: Optional[float] = None,
+    delay: float | None = None,
 ) -> bool:
     """Schedule one project-group pass for the offering; False if one is pending."""
     key = str(offering.uuid)
