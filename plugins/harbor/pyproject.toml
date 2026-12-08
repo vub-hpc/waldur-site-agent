@@ -1,12 +1,12 @@
 [project]
 name = "waldur-site-agent-harbor"
-version = "1.0.8rc12"
+version = "1.0.8rc19"
 description = "Harbor container registry plugin for Waldur Site Agent"
 readme = "README.md"
 authors = [{ name = "OpenNode Team", email = "info@opennodecloud.com" }]
-requires-python = ">=3.9.2, <4"
+requires-python = ">=3.10, <4"
 dependencies = [
-    "waldur-site-agent>=1.0.8rc12",
+    "waldur-site-agent>=1.0.8rc19",
     "httpx>=0.25.0"
 ]
 
@@ -23,6 +23,9 @@ harbor = "waldur_site_agent_harbor.backend:HarborBackend"
 
 [project.entry-points."waldur_site_agent.backend_settings_schemas"]
 harbor = "waldur_site_agent_harbor.schemas:HarborBackendSettingsSchema"
+
+[tool.ruff]
+extend = "../../pyproject.toml"
 
 [tool.ruff.lint.extend-per-file-ignores]
 "tests/**/*.py" = [

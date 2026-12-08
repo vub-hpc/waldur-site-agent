@@ -1,78 +1,114 @@
 # waldur-site-agent-rancher-kc-crd
 
-CRD-driven Rancher + Keycloak membership-sync plugin for Waldur Site
-Agent. Translates Waldur `Resource` + `ResourceProject` + `UserRole`
-state into `ManagedRancherProject` Custom Resources; the
-`rancher-keycloak-operator` running inside the target Kubernetes
-cluster owns the actual Rancher project + Keycloak group lifecycle.
+CRD-driven Rancher plugin for Waldur Site Agent. Translates each Waldur `ResourceProject` into a
+`ManagedRancherProject` Custom Resource: the Rancher project, its quotas, and one role binding per
+mapped Waldur role. The `rancher-keycloak-operator` running inside the target Kubernetes cluster
+reconciles them in Rancher.
+
+Access comes only from Waldur. Nobody's membership is written to the CR or to Keycloak: a Keycloak
+protocol mapper asks Waldur at login which roles the user holds and writes the matching group
+names into the token, and Rancher grants access through the bindings for those groups.
 
 ## At a glance
 
 | Entry point | Group | Role |
 |---|---|---|
 | `rancher-kc-crd` | `waldur_site_agent.backends` | membership sync only |
+| `waldur-rancher-kc-crd-import` | console script | one-off migration of existing Rancher access into Waldur |
 
 **Modes:** `membership_sync`, `event_process`.
 
 | Operation | Behaviour |
 |---|---|
 | Create / terminate resource | Not handled — clusters pre-exist; use another backend for orders |
-| Add / remove members | Writes one `ManagedRancherProject` CR per ResourceProject; the operator binds Keycloak groups |
+| ResourceProjects | One `ManagedRancherProject` CR each, a binding per mapped role; removed ones are deleted |
+| Add / remove members | **No-op** — a grant or revoke reaches Rancher with the user's next token |
 | Pause / downscale / restore | **No-op** — returns `True` without changing anything |
 | Usage reporting | **No-op** — reports nothing |
 
 ## Expected operator
 
-This plugin only writes CRs — it relies on
-[`waldur/rancher-keycloak-operator`][operator-github] to be running
-in the target Kubernetes cluster. That operator owns the
-`ManagedRancherProject` and `RancherProjectInventory` CRD definitions
-and is the only thing that talks to Rancher and Keycloak APIs.
+This plugin only writes CRs — it relies on [`waldur/rancher-keycloak-operator`][operator-github]
+running in the target Kubernetes cluster with `MEMBERSHIP_MODE=token`, in which the operator
+creates no Keycloak groups and only binds the group names in Rancher. The operator owns the
+`ManagedRancherProject` CRD and is the only thing that talks to the Rancher API.
 
-Minimum operator version compatible with the current plugin: **`0.3.0`**.
-**Recommended: `0.3.1`+** — earlier 0.3.x bug-fixes a metadata-sync gap
-where description / organization / projectSlug changes never reached
-Rancher after the initial create. The plugin no longer emits
-`spec.namespace`, which `0.2.x` operators relied on for namespace
-creation; earlier versions also miss audit fields and the
-stale-project-ID cleanup fallback that the plugin assumes.
-
-Attribute lookup (`keycloak_user_lookup: attribute`, see
-[Matching users across Keycloaks by civil code](#matching-users-across-keycloaks-by-civil-code))
-needs operator **`0.5.0`+**: older CRDs reject the `lookupAttribute`
-member field, so the plugin emits it only when attribute lookup is
-configured.
-
-The operator's helm chart lives in its own repo under
-`helm/rancher-keycloak-operator/`; install instructions are in the
-[Setup](#setup) section below.
+The CRs carry `spec.keycloak.roleBindings[]` and `spec.cluster.keycloak.roleBindings[]` as
+`{groupName, rancherRole}`, without the `members`, `parentGroupName` and `enabled` fields of the
+old Keycloak mode, so the plugin needs an operator whose CRD has dropped them.
 
 [operator-github]: https://github.com/waldur/rancher-keycloak-operator
 
 ## Scope
 
-**`membership_sync_backend` only.** This plugin handles user-to-project
-role bindings. It does not provision or terminate Rancher clusters,
-does not process orders, and does not report usage. Order processing
-and reporting are out of scope; if the offering needs them they have
-to be wired through other backends.
+**`membership_sync_backend` only.** It does not provision or terminate Rancher clusters, does not
+process orders, and does not report usage.
 
-**Cluster pre-exists.** Each Waldur Resource's `backend_id` is its
-Rancher cluster ID; this plugin does not stand up Rancher clusters.
+**Cluster pre-exists.** Each Waldur Resource's `backend_id` is its Rancher cluster ID.
 
-**Opt-in per offering.** Set
-`membership_sync_backend: rancher-kc-crd` on the offering's
-site-agent config to route its membership sync through this plugin.
+**Opt-in per offering.** Set `membership_sync_backend: rancher-kc-crd` on the offering's
+site-agent config to route it through this plugin. The site agent's generic team-vs-backend
+membership diff is skipped (`skip_resource_team_diff`): the plugin reports no members.
 
-**Membership is per-ResourceProject, not a flat per-Resource team.**
-Unlike SLURM-style backends, there's no single "team" for the whole
-Resource — each ResourceProject has its own `UserRole` list, and
-that's what drives Keycloak group membership (see
-[User identity matching](#user-identity-matching) for exactly which
-field). The site agent's generic team-vs-backend membership diff
-(used by flat-team backends to detect new/stale users) doesn't apply
-here and is skipped for this backend — see `skip_resource_team_diff`
-in `waldur_site_agent_rancher_kc_crd/backend.py`.
+---
+
+## How access works
+
+On every membership-sync cycle the agent lists the ResourceProjects of each Resource and writes,
+per ResourceProject:
+
+- one `ManagedRancherProject` CR with the Rancher project name, quotas (`limits`), description,
+  organization and project slugs, and `resourceProjectUuid`, which ties the CR to its Rancher
+  project (see below);
+- one binding per `role_map` entry (project scope) and per `cluster_role_map` entry (cluster
+  scope), whoever holds the role in Waldur;
+- group names rendered from `group_name_template` and `cluster_group_name_template`.
+
+It never calls the `list_users` endpoints and reports no per-user state. The ResourceProject's
+state in Waldur follows the CR's phase (`Ready` → OK, `Error` → Erred with the failing
+conditions).
+
+**The Keycloak mapper must render the same group names.** The defaults are:
+
+| Scope | Default template | Example |
+|---|---|---|
+| project | `c_${cluster_id}_${rp_uuid}_${role_name}` | `c_c-m-abc12345_8706dd1a…_project_admin` |
+| cluster | `c_${cluster_id}_${resource_uuid}_cluster_${role_name}` | `c_c-m-abc12345_3f2a…_cluster_cluster_admin` |
+
+`rp_uuid` and `resource_uuid` are 32 hex characters and `role_name` is the Waldur role name. The
+cluster template carries `${resource_uuid}` so two Waldur resources that point at the same
+cluster (same `backend_id`) do not share cluster groups. A custom template on one side needs the
+same template on the other, or the binding names a group nobody's token carries.
+
+A role added to a map shows up as a new binding on the next cycle; a role removed from a map drops
+its binding.
+
+### Rancher roles
+
+Waldur must be the only place that grants access to these projects, so no role in `role_map` may
+let its holder grant access inside Rancher. The built-in `project-owner` breaks that rule:
+validated on Rancher v2.14.3, a `project-owner` can add any Rancher user to the project, create
+RoleBindings in the project's namespaces (it inherits Kubernetes `admin`) and edit the project,
+including the quotas Waldur sets. None of these changes come from Waldur, and none of them are
+removed. `cluster-owner` does the same at cluster scope.
+
+The Rancher setup therefore has to provide this mapping:
+
+| Waldur role | Rancher role template |
+|---|---|
+| `project_admin` (resource project) | [`waldur-project-admin`][wpa-template] |
+| `project_member` (resource project) | `project-member` (built-in) |
+| `cluster_admin` (resource) | [`waldur-cluster-admin`][wca-template] |
+
+`waldur-project-admin` is `project-owner` without those rights: project members are read-only, it
+inherits Kubernetes `edit` instead of `admin`, and it has no `own` on the project. It can still
+create namespaces in the project, run workloads in them and read nodes. `waldur-cluster-admin` is
+the cluster-scope counterpart. Both templates ship in the operator repository; apply them to the
+Rancher management cluster (`kubectl apply -f …`) before pointing the maps at them: the operator
+refuses to bind a role template that doesn't exist (`UnknownRoleTemplate`).
+
+[wpa-template]: https://github.com/waldur/rancher-keycloak-operator/blob/main/examples/waldur-project-admin.roletemplate.yaml
+[wca-template]: https://github.com/waldur/rancher-keycloak-operator/blob/main/examples/waldur-cluster-admin.roletemplate.yaml
 
 ---
 
@@ -83,15 +119,13 @@ flowchart LR
     subgraph Waldur ["Waldur Mastermind"]
         WR[Resource]
         WRP[ResourceProject]
-        WUR[UserRole]
-        WR --- WRP --- WUR
+        WR --- WRP
     end
 
     subgraph Agent ["Site Agent / this plugin"]
         PR[pull_resource]
         TR[translator.build_cr_spec]
         CC[CrdClient.apply / list / delete]
-        SR[status_reader]
     end
 
     subgraph K8s ["Kubernetes cluster"]
@@ -100,37 +134,23 @@ flowchart LR
         CR -. watched by .-> OP
     end
 
-    subgraph External ["External APIs"]
-        RA[Rancher Mgmt API]
-        KC[Keycloak Admin API]
+    subgraph IdP ["Login"]
+        KC[Keycloak + Waldur mapper]
     end
 
-    Waldur -- "SDK GET<br/>(provider-resource-projects,<br/>list_users)" --> PR
-    PR --> TR --> CC -- "kube apply" --> CR
-    CR --> SR
-    SR -- "status.* + drift" --> Waldur
+    RA[Rancher Mgmt API]
 
-    OP -- "v3 REST" --> RA
-    OP -- "Admin REST" --> KC
+    Waldur -- "SDK GET<br/>provider-resource-projects" --> PR
+    PR --> TR --> CC -- "kube apply" --> CR
+    CR -- "status.phase" --> PR
+    PR -- "set_state_ok / erred" --> Waldur
+
+    OP -- "v3 REST: projects, quotas, PRTB/CRTB" --> RA
+    Waldur -- "roles at login" --> KC
+    KC -- "token with group names" --> RA
 ```
 
-The plugin's responsibilities stop at writing CRs and reading their
-status. The operator owns:
-
-- creating / adopting Rancher projects, namespaces, and resource quotas
-- creating Keycloak parent + child groups and binding them to the
-  Rancher project via `ProjectRoleTemplateBinding` (PRTB) with
-  `groupPrincipalId: keycloakoidc_group://<group-name>`
-- adding/removing users to/from Keycloak groups based on
-  `spec.keycloak.roleBindings[].members[]`
-- cascading cleanup on CR delete (`@kopf.on.delete`)
-
----
-
-## Sequence: end-to-end membership sync
-
-This is what happens on a single `pull_resource` call (i.e. one
-membership-sync cycle per Resource the offering owns).
+## Sequence: one membership-sync cycle
 
 ```mermaid
 sequenceDiagram
@@ -141,52 +161,39 @@ sequenceDiagram
     participant K as Kubernetes API
     participant OP as Operator
     participant R as Rancher
-    participant KC as Keycloak
 
     SA->>PG: pull_resource(WaldurResource)
     PG->>W: GET /api/marketplace-provider-resource-projects/?resource_uuid=…
     W-->>PG: [RP1, RP2, …]
     loop per ResourceProject
-        PG->>W: GET /api/marketplace-provider-resource-projects/<uuid>/list_users/
-        W-->>PG: [UserRole, …]
-        PG->>PG: build_cr_spec(resource, RP, users)
+        PG->>PG: build_cr_spec(resource, RP, role maps)
         PG->>K: kube apply ManagedRancherProject (server-side)
         K-->>OP: watch event (create/update)
-        OP->>R: ensure project (create or adopt by name)
-        OP->>R: ensure namespace + ResourceQuota
-        OP->>KC: ensure parent group, child groups
-        OP->>R: ensure PRTB(s) bound to KC groups
-        OP->>KC: GET /users/{id} or /users?username=X<br/>(per member)
-        OP->>KC: add/remove user from KC group
-        OP->>K: patch status.conditions + status.keycloakRoleBindings.syncedMembers
+        OP->>R: ensure project (create, or adopt by annotation), quota
+        OP->>R: ensure PRTB / CRTB per binding (group principal)
+        OP->>K: patch status
         PG->>K: kube get ManagedRancherProject
-        K-->>PG: status.* (synced members per binding)
+        PG->>W: set_state_ok / set_state_erred from status.phase
     end
     PG->>K: list ManagedRancherProject by label waldur.io/resource-uuid
-    K-->>PG: [all CRs for this resource]
     PG->>K: kube delete (CRs whose RP no longer in Waldur)
-    K-->>OP: watch event (delete)
-    OP->>R: delete PRTBs + project (with stale-ID find-by-name fallback)
-    OP->>KC: delete child groups, parent group if empty
-    PG-->>SA: BackendResourceInfo(users=union of synced members)
+    PG-->>SA: BackendResourceInfo(users=[])
 ```
 
 **Key invariants:**
 
-- **Idempotent at every step.** Re-applying the same CR yields the
-  same Rancher project and Keycloak groups. Re-syncing with the same
-  user set is a no-op on the Rancher/Keycloak side.
-- **One CR per ResourceProject**, named
-  `<resource.slug>-<rp.uuid[:8]>`. Stable across renames.
-- **Orphan pruning by label.** CRs are stamped with
-  `metadata.labels.waldur.io/resource-uuid`; on each sync the plugin
-  computes the set of expected CR names from the *current* Waldur RP
-  list, then deletes any label-matching CR outside that set.
-- **Lookup-only for users.** The operator never creates Keycloak
-  users; it only binds existing ones. Users absent from Keycloak get
-  a `WARNING User <id> not found in Keycloak` and are skipped (the
-  PRTB and the group are still created — they're just empty for that
-  user).
+- **Idempotent.** Re-applying the same CR yields the same Rancher project and bindings.
+- **One CR per ResourceProject**, named `<resource.slug>-<rp.uuid[:8]>`. Stable across renames.
+- **Orphan pruning by label.** CRs carry `metadata.labels.waldur.io/resource-uuid`; on each sync
+  the plugin deletes any label-matching CR whose ResourceProject is gone from Waldur.
+
+**Adoption and deletion go by annotation, not by name.** The operator marks each Rancher project
+it creates with the annotation `waldur/resource_project_uuid`. It adopts an existing project only
+when that annotation equals the CR's `spec.resourceProjectUuid`; a project with the same name but
+no annotation, or another UUID, is left alone and a new project is created next to it. When a CR
+is deleted, the operator deletes only the project it tracks (`status.rancherProjectId`), and only
+while that project still carries the CR's annotation; otherwise it leaves Rancher untouched. To
+bring an existing project under a ResourceProject, annotate it first — the import below does that.
 
 ---
 
@@ -200,7 +207,6 @@ sequenceDiagram
     participant K as Kubernetes
     participant OP as Operator
     participant R as Rancher
-    participant KC as Keycloak
 
     Note over SA: pull_resource loop completes — 2 CRs applied for RP1, RP2
     SA->>W: GET resource-projects?resource_uuid=…
@@ -211,15 +217,11 @@ sequenceDiagram
     SA->>K: kube delete CR_RP2
     K-->>OP: watch event (delete + finalizer hold)
     OP->>R: delete PRTBs for RP2's project
-    OP->>KC: remove members from KC groups
-    OP->>KC: delete KC child groups
-    OP->>KC: delete KC parent group (if empty)
-    OP->>R: delete Rancher project
-    alt stored project ID is stale (e.g. project recreated externally with new ID)
-        OP->>R: DELETE /v3/projects/<stored_id> -> 404
-        OP->>R: GET /v3/projects?clusterId=…&name=<projectName>
-        R-->>OP: {id: <current_id>}
-        OP->>R: DELETE /v3/projects/<current_id> -> 200
+    OP->>R: GET /v3/projects/<tracked id>
+    alt still annotated waldur/resource_project_uuid=<RP2 uuid>
+        OP->>R: DELETE /v3/projects/<tracked id>
+    else missing, or annotation removed or changed
+        Note over OP: leave Rancher untouched
     end
     OP->>K: remove finalizer (CR fully gone)
 ```
@@ -232,226 +234,21 @@ different source) are never touched.
 
 ---
 
-## Sequence: cleanup on stale `rancherProjectId`
+## Migrating existing access into Waldur
 
-When a Rancher project is externally deleted and recreated between
-two operator reconciles, the CR's `status.rancherProjectId` points
-at a non-existent ID. The cleanup falls back to finding the live
-project by `clusterId+projectName`:
-
-```mermaid
-sequenceDiagram
-    autonumber
-    participant U as User / Test
-    participant K as Kubernetes
-    participant OP as Operator
-    participant R as Rancher
-
-    Note over U: status.rancherProjectId = p-OLD<br>(actual Rancher project: p-NEW, same name)
-    U->>K: kubectl delete mrp <name>
-    K-->>OP: on_delete handler fires
-    OP->>R: DELETE /v3/projects/p-OLD
-    R-->>OP: 404 Not Found
-    Note over OP: delete_project returned False<br>-> stored ID is stale
-    OP->>R: GET /v3/projects?clusterId=…&name=<projectName>
-    R-->>OP: [{id: p-NEW, …}]
-    OP->>OP: log WARNING — stored projectId p-OLD was stale, deleting current p-NEW found by name
-    OP->>R: DELETE /v3/projects/p-NEW
-    R-->>OP: 200 OK
-    OP->>K: cleanup complete — release finalizer
-```
-
-This was the failure mode that left orphan Rancher projects after
-external recreation; fix landed in operator `0.2.2`.
-
----
-
-## Setup
-
-### 1. Operator: install in target cluster
-
-The [`waldur/rancher-keycloak-operator`][operator-github] must be
-running in the cluster you point this plugin at. One operator
-instance handles **all** `ManagedRancherProject` CRs in its
-namespace; one operator can manage Rancher projects across multiple
-downstream Rancher clusters (each CR specifies its own `clusterId`).
-
-#### 1a. CRDs
-
-```bash
-# Clone the operator repo (separate from waldur-site-agent):
-git clone https://github.com/waldur/rancher-keycloak-operator.git
-cd rancher-keycloak-operator
-
-kubectl apply -f helm/rancher-keycloak-operator/templates/crds/
-kubectl get crds | grep waldur.io
-# expect:
-#   managedrancherprojects.waldur.io
-#   rancherprojectinventories.waldur.io
-```
-
-#### 1b. Helm install (published image)
-
-The published image is `opennode/rancher-keycloak-operator:<version>`
-on Docker Hub. Pin a specific version (don't use `:latest`):
-
-```bash
-kubectl create namespace waldur-system
-
-helm upgrade --install rko \
-  ./helm/rancher-keycloak-operator \
-  --namespace waldur-system \
-  --set image.repository=opennode/rancher-keycloak-operator \
-  --set image.tag=0.3.1 \
-  --set image.pullPolicy=IfNotPresent \
-  --set "config.rancher.url=https://rancher.example.com" \
-  --set "config.rancher.bearerToken=<rancher-bearer-token>" \
-  --set "config.rancher.verifySsl=true" \
-  --set "config.keycloak.url=https://keycloak.example.com" \
-  --set "config.keycloak.realm=<realm>" \
-  --set "config.keycloak.userRealm=master" \
-  --set "config.keycloak.username=<kc-admin-user>" \
-  --set "config.keycloak.password=<kc-admin-password>" \
-  --set "config.keycloak.verifySsl=true"
-
-kubectl rollout status deploy/rko-rancher-keycloak-operator -n waldur-system
-```
-
-#### 1c. Smoke-test the operator (optional but recommended)
-
-The [operator repo][operator-github] ships a Tier-1 runbook at
-`docs/tier-1-runbook.md` that walks through applying a hand-crafted
-CR end-to-end against the configured Rancher and Keycloak before
-wiring in the site-agent. Run it once per cluster to catch
-credential / connectivity issues early.
-
-#### 1d. Required Rancher + Keycloak permissions
-
-| System | Role / scope |
-|---|---|
-| Rancher token | unscoped admin OR cluster-owner across all clusters this operator instance will manage |
-| Keycloak admin user | realm-admin on the target realm (group create/delete, group member add/remove, user lookup) |
-
----
-
-### 2. Plugin: install on the site-agent host
-
-The plugin is a workspace member of the
-`waldur-site-agent` repo and is installed automatically when you run
-`uv sync --all-packages` at the repo root. To verify it's discovered:
-
-```bash
-uv run python -c "from waldur_site_agent_rancher_kc_crd import backend; print(backend.RancherKcCrdBackend)"
-```
-
-#### 2a. Site-agent host needs
-
-- Network access to: Waldur Mastermind API, the Kubernetes API of the
-  cluster running the operator.
-- A kubeconfig file (or in-cluster service-account credentials if
-  you run the agent inside the operator's cluster).
-- The Kubernetes API user must be allowed to
-  `get/list/create/update/delete/patch` `managedrancherprojects.waldur.io`
-  in the chosen namespace.
-
-#### 2b. Configure the offering
-
-Add a stanza to `waldur-site-agent-config.yaml`. Full reference at
-[examples/rancher-kc-crd-config.yaml](examples/rancher-kc-crd-config.yaml).
-
-```yaml
-offerings:
-  - name: "my-rancher-offering"
-
-    waldur_api_url: "https://waldur.example.com/api/"
-    waldur_api_token: "${WALDUR_API_TOKEN}"
-    waldur_offering_uuid: "<offering-uuid>"
-
-    backend_type: "rancher-kc-crd"
-    membership_sync_backend: "rancher-kc-crd"
-
-    backend_settings:
-      # Repeats the top-level waldur_api_url/waldur_api_token on purpose.
-      # This plugin fetches ResourceProjects and UserRoles directly from
-      # Waldur inside pull_resource, but backends aren't handed the
-      # framework's own Waldur client -- that's deliberately scoped to
-      # the processor, not backends in general. So the plugin builds its
-      # own AuthenticatedClient from these settings instead. Most other
-      # backends don't need this because they don't talk to the Waldur
-      # API themselves.
-      waldur_api_url: "https://waldur.example.com/api/"
-      waldur_api_token: "${WALDUR_API_TOKEN}"
-      waldur_verify_ssl: true
-
-      # Where the operator listens.
-      kubeconfig_path: "~/.kube/config"   # or omit for in-cluster
-      context: "my-cluster"
-      namespace: "waldur-system"
-
-      # Cluster ID comes from each Resource's `backend_id` (1:1 with
-      # a Rancher downstream cluster). There is no offering-level
-      # cluster_id setting -- if a resource's backend_id is empty,
-      # CR build raises a clear error rather than emitting an
-      # invalid CR.
-
-      # Keycloak group naming -- see note A below for the full variable
-      # list, including ${customer_slug}, ${project_slug}, ${resource_slug},
-      # and ${rp_uuid_short}. The default keeps the names compact and
-      # immutable; override `group_name_template` for human-readable
-      # group names.
-      parent_group_name: "c_${cluster_id}"
-      group_name_template: "c_${cluster_id}_${rp_uuid}_${role_name}"  # default
-
-      # Map Waldur offering role names -> Rancher role template IDs.
-      # Roles absent from this map are skipped (operator can't bind them).
-      role_map:
-        project_member: "project-member"
-        project_admin: "project-owner"
-        create_ns: "create-ns"
-
-      # User-identity link to Keycloak. See "User identity matching" below.
-      keycloak_user_identity_source: username  # default
-      keycloak_user_lookup: username           # default
-```
-
-#### 2c. Run
-
-`rancher-kc-crd` is a `membership_sync_backend` only. Order
-processing and reporting still need other backends (or none).
-
-```bash
-uv run waldur_site_agent --mode membership_sync \
-    --config-file waldur-site-agent-config.yaml
-```
-
-Observability:
-
-```bash
-# Watch CRs being created/updated/deleted
-kubectl get mrp -n waldur-system -L waldur.io/resource-uuid -w
-
-# Inspect any CR's reconciliation state
-kubectl describe mrp <name> -n waldur-system
-
-# Operator logs (cleanup, member sync, drift)
-kubectl logs deploy/rko-rancher-keycloak-operator -n waldur-system --tail=100 -f
-```
-
----
-
-## Importing access from existing clusters
-
-The sync is one-way: Waldur is the source of truth, and the agent never reads the bindings a
-cluster already has. Pointed at a cluster that is already in use, it adopts each Rancher project
-whose name matches a ResourceProject and grants only what Waldur knows. Existing project and
-cluster role bindings keep working, because the operator only touches bindings for its own
-groups, but Waldur doesn't show them. Import them **before the agent's first sync** with
-`waldur-rancher-kc-crd-import`.
+`waldur-rancher-kc-crd-import` is a **one-off migration tool**, not part of the agent. Waldur is
+the only source of access: the agent never reads the bindings a cluster already has, and the
+Keycloak token carries only the roles Waldur knows. Pointed at a cluster that is already in use,
+the operator adopts only the Rancher projects annotated with their ResourceProject's UUID (and
+creates a second project next to any other), and access granted only in Rancher or Keycloak is
+not in anyone's token. Import it into Waldur **before the agent's
+first sync**. Moving from the operator's old Keycloak mode is covered by the operator's
+[migration runbook][runbook].
 
 This assumes the offering's Resources already exist in Waldur with `backend_id` set to the
-Rancher cluster ID. The command reads the agent config for the offering, `role_map`,
-`cluster_role_map` and the identity settings, and takes the Rancher and Keycloak credentials from
-the environment variables the operator uses:
+Rancher cluster ID. The command reads the agent config for the offering, `role_map` and
+`cluster_role_map`, and takes the Rancher and Keycloak credentials from the environment variables
+the operator uses:
 
 ```bash
 export RANCHER_URL=https://rancher.example.com RANCHER_BEARER_TOKEN=token-...
@@ -489,11 +286,18 @@ uv run waldur-rancher-kc-crd-import apply -c waldur-site-agent-config.yaml \
     -i inventory-c-m-abc12345.json --project analytics
 ```
 
-`apply` creates a ResourceProject for each Rancher project, named exactly like the project so
-that the operator adopts it, and records the Rancher project ID as its `backend_id`. It then
-grants each user the Waldur role that maps back to their Rancher role template: `role_map` for
-project bindings, `cluster_role_map` for cluster bindings. It can be re-run safely: existing
-ResourceProjects and roles are left as they are, and a missing `backend_id` is filled in.
+`apply` creates a ResourceProject for each Rancher project, named like the project, and records
+the Rancher project ID as its `backend_id`. It then annotates the Rancher project with
+`waldur/resource_project_uuid=<ResourceProject UUID>`, so that the operator adopts it instead of
+creating a second one, and grants each user the Waldur role that maps back to their Rancher role
+template: `role_map` for project bindings, `cluster_role_map` for cluster bindings. The dry run
+lists the annotation as `mark`. It can be re-run safely: existing ResourceProjects, roles and a
+matching annotation are left as they are, and a missing `backend_id` or annotation is filled in.
+
+The annotation is the only thing the import writes to Rancher, read back from the live project
+and merged with its other annotations. The Rancher token must be allowed to update the projects:
+an admin token, or one of a user who is `cluster-owner` of each cluster, as the operator's token
+is.
 
 The Waldur token must be a **staff token**. The import lists the offering's resources as their
 provider, records backend IDs through the provider API, and looks users up across organizations;
@@ -512,15 +316,16 @@ The plan lists everything it skips, with the reason:
 
 - the `Default` and `System` projects (`--include-system` imports them);
 - a Rancher project already linked, by `backend_id`, to a ResourceProject with a different
-  name: the operator adopts by name, so a second ResourceProject would put two CRs on one
-  project;
-- several projects on one cluster sharing a name, because the operator would adopt an arbitrary
-  one of them;
+  name: a second ResourceProject would put two CRs on one project;
+- a Rancher project whose `waldur/resource_project_uuid` annotation already names another
+  ResourceProject, grants included: it belongs to that one;
+- several projects on one cluster sharing a name, because a ResourceProject of that name could
+  stand for any of them;
 - role templates that no Waldur role maps to, and Waldur roles the offering doesn't define;
 - principals that aren't Keycloak OIDC users or groups (local Rancher users, other auth
   providers);
-- Keycloak users with no matching active Waldur user under the configured identity settings,
-  for example a user who has never logged in to Waldur.
+- Keycloak users with no matching active Waldur user under the identity settings (below), for
+  example a user who has never logged in to Waldur.
 
 Rancher makes whoever creates a project its `project-owner`. Projects created by one admin
 therefore all carry that admin's binding, and the import grants the matching Waldur role on every
@@ -532,151 +337,31 @@ is written with mode `0600`, because it names users and, in civil-code mode, con
 codes.
 
 After the agent's first sync, confirm the CRs are `Ready` and that users have access through the
-new groups. Then delete the old bindings in Rancher; the operator never removes them. Keep in
+groups in their token. Then delete the old bindings in Rancher; the operator never removes them. Keep in
 mind that an adopted project is treated like any other: **removing its ResourceProject from
 Waldur deletes the Rancher project**.
 
----
+**Identity settings.** To find the Waldur user behind a Keycloak user, the import matches the
+Keycloak username by default against the Waldur username. Other deployments set it on the command
+line (both `inventory` and `apply`, with the same values); the `keycloak_*` settings of an older
+agent config are read too, and the flags override them:
 
-## User identity matching
-
-Each CR member is `{userIdentifier, lookupByID[, lookupAttribute]}`.
-Two settings decide what goes in it:
-
-- `keycloak_user_identity_source` — the Waldur field that supplies
-  `userIdentifier`: `username` (default), `uuid`, or `civil_number`.
-- `keycloak_user_lookup` — how the operator finds that value in the
-  Rancher Keycloak: `username` (default), `id` (Keycloak user ID), or
-  `attribute` (a user attribute named by `keycloak_lookup_attribute`).
-
-`keycloak_use_user_id: true` is the deprecated spelling of
-`source: uuid` + `lookup: id`; it still works (with a warning in the
-agent log) and produces the same CRs as before. Combining it with
-conflicting new settings is rejected.
-
-**Username (default) — `source: username`, `lookup: username`**
-: Plugin sends `UserRole.user_username`. Operator does
-  `GET /admin/realms/<realm>/users?username=X&exact=true` and uses
-  the resulting `user.id` for group membership operations. Works in
-  both OIDC and self-hosted Waldur as long as Waldur usernames
-  align with Keycloak usernames — the typical OIDC mapping does this
-  via the `preferred_username` claim.
-
-**UUID — `source: uuid`, `lookup: id`**
-: Plugin sends `UserRole.user_uuid`. Operator does
-  `GET /admin/realms/<realm>/users/{uuid}` (matches the Keycloak
-  internal `user.id`). Use this only when Waldur was OIDC-provisioned
-  AND its user UUIDs were seeded from the Keycloak `sub` claim, so
-  that `Waldur.user.uuid == Keycloak.user.id`. The username path is
-  preferred because it tolerates UUID divergence and works in more
-  topologies.
-
-**This is not `OfferingUser.username`.** SLURM-style backends key
-membership off `OfferingUser.username` — a per-offering, often
-auto-generated identifier (e.g. a POSIX account name like
-`test-rancher-00`) meant for the *target system*, not Keycloak. This
-plugin never looks at that field. Its membership unit is each
-ResourceProject's `UserRole`, and the identity it hands to the
-operator is `UserRole.user_username` (or `user_uuid`) — the person's
-actual Waldur account identity. If a user was added to Keycloak under
-a name that doesn't match their real Waldur username, the operator
-logs `WARNING User <id> not found in Keycloak` and silently skips
-them (see Troubleshooting) even though everything else — CR, group,
-PRTB — looks fully synced.
-
-**The operator never creates users.** A user that doesn't exist in
-Keycloak under the chosen identifier gets logged as
-`WARNING User <id> not found in Keycloak` and is skipped — the
-PRTB and the group are still created and bound, the user just isn't
-a member yet. They become a member on the next reconcile after the
-user appears in Keycloak (e.g. their first OIDC login).
-
-**Civil code — `source: civil_number`**
-: For a Rancher Keycloak that is not the one Waldur logs in with; see
-  the next section.
-
-The CR identifier and the identity reported back to Waldur are kept
-apart: the membership sync report is keyed by `username` in username
-mode and by `user_uuid` in the uuid and civil-number modes.
-
----
-
-## Matching users across Keycloaks by civil code
-
-When Waldur and Rancher authenticate against **different** Keycloaks,
-Waldur usernames and UUIDs mean nothing on the Rancher side. What both
-sides share is the person's civil code (personal identification code),
-which Waldur stores as `civil_number`. Set
-`keycloak_user_identity_source: civil_number` and pick the lookup that
-matches how the Rancher Keycloak stores the code.
-
-| Key | Values (default first) | Meaning |
+| Flag | Old setting | Values |
 |---|---|---|
-| `keycloak_user_identity_source` | `username`, `uuid`, `civil_number` | Waldur field that becomes `userIdentifier` |
-| `keycloak_user_lookup` | `username`, `id`, `attribute` | How the operator looks it up; `id` needs source `uuid` |
-| `keycloak_lookup_attribute` | string | Attribute to match; required with (only with) lookup `attribute` |
-| `keycloak_user_identity_template` | `${value}`, e.g. `EE${value}` | Rendered around the source value |
-| `keycloak_user_identity_lowercase` | `true` for lookup `username`, else `false` | Lowercase the result |
+| `--identity-source` | `keycloak_user_identity_source` | `username` (default), `uuid`, `civil_number` |
+| `--user-lookup` | `keycloak_user_lookup` | `username` (default), `id` (with `uuid`), `attribute` |
+| `--lookup-attribute` | `keycloak_lookup_attribute` | Keycloak user attribute, with `--user-lookup attribute` |
+| `--identity-template` | `keycloak_user_identity_template` | e.g. `EE${value}` (default `${value}`) |
+| `--[no-]identity-lowercase` | `keycloak_user_identity_lowercase` | default: lowercase for `username` lookup only |
 
-**Layout 1 — the username is the civil code.** E.g. a Keycloak brokering
-TARA with the `sub` claim (`EE38001010000`) mapped to the username.
-Use `keycloak_user_lookup: username` (the default) and a template for
-any country prefix:
+The agent refuses to start with those settings in its config, so remove them once the import is
+done.
 
-```yaml
-keycloak_user_identity_source: civil_number
-keycloak_user_identity_template: "EE${value}"
-# keycloak_user_lookup: username   (default)
-```
-
-Keycloak stores usernames lowercased and the operator compares the spec
-string with the stored username, so the identifier is lowercased by
-default (`ee38001010000`). A mixed-case value would be added and
-removed again on every reconcile.
-
-**Layout 2 — the civil code is a user attribute.** Use attribute lookup
-and name the attribute. Requires operator **`0.5.0`+**. The attribute
-must be declared in the realm's user profile with **edit permission
-`admin` only**, or filled by an identity-provider or LDAP mapper.
-Attribute lookup gives the grant to whoever holds the value, so a
-user-editable attribute would let anyone copy someone else's civil code
-into their own profile. The operator refuses attribute lookups in that
-case and logs an error:
-
-```yaml
-keycloak_user_identity_source: civil_number
-keycloak_user_lookup: attribute
-keycloak_lookup_attribute: personalCode
-# keycloak_user_identity_template: "EE${value}"   if the stored value is prefixed
-```
-
-The value is matched verbatim (no lowercasing unless
-`keycloak_user_identity_lowercase: true`), and `syncedMembers` in the CR
-status echoes it.
-
-**The offering must expose the civil code.** Waldur includes
-`user_civil_number` in the `list_users` responses the plugin reads only
-when the offering's user attribute config has `expose_civil_number`
-enabled. Without it no member can be matched: the plugin logs a warning
-each cycle naming the setting, and every grant is reported as
-`missing_in_idp` with "Civil code not available for this user". A user
-whose civil code is empty is skipped the same way, individually.
-
-**Privacy.** Civil codes never leave the agent towards Waldur — sync
-reports are keyed by `user_uuid` and the plugin maps confirmed members
-back to UUIDs — and agent logs show them masked (`3800…00`). They are,
-however, stored **in plaintext** in each CR's `spec` and `status`
-(`userIdentifier`, `syncedMembers`). Keep `get`/`list`/`watch` on
-`managedrancherprojects` in the CR namespace restricted to the agent,
-the operator and cluster administrators.
+[runbook]: https://code.opennodecloud.com/waldur/rancher-keycloak-operator/-/blob/main/docs/migrate-from-keycloak-mode.md
 
 ---
 
 ## Configuration reference
-
-`waldur_api_url`/`waldur_api_token` below intentionally repeat the
-offering's top-level fields of the same name — see the setup example
-above for why.
 
 | Key | Type | Required | Description |
 |---|---|---|---|
@@ -686,91 +371,54 @@ above for why.
 | `kubeconfig_path` | string | no | Path to a kubeconfig file. Omit to use in-cluster credentials. |
 | `context` | string | no | kubeconfig context to use when `kubeconfig_path` is set. |
 | `namespace` | string | no (default `waldur-system`) | Namespace for `ManagedRancherProject` CRs. |
-| `parent_group_name` | string | no | Top-level KC group; var `${cluster_id}`. Default `c_${cluster_id}`. |
-| `group_name_template` | string | no | Per-role child KC group, vars in **note A**. |
-| `role_map` | dict | no (default `{}`) | Waldur role → Rancher project role template ID; see **note C**. |
-| `cluster_role_map` | dict | no | Resource-level role → Rancher cluster role template ID; see **note C**. |
-| `cluster_group_name_template` | string | no | KC group per cluster role. |
-| `keycloak_user_identity_source` | string | no (default `username`) | `username`, `uuid` or `civil_number`. |
-| `keycloak_user_lookup` | string | no (default `username`) | `username`, `id` or `attribute`. |
-| `keycloak_lookup_attribute` | string | with lookup `attribute` | User attribute to match (operator `0.5.0`+). |
-| `keycloak_user_identity_template` | string | no (default `${value}`) | E.g. `EE${value}`. |
-| `keycloak_user_identity_lowercase` | bool | no | Default `true` for lookup `username`, `false` otherwise. |
-| `keycloak_use_user_id` | bool | no | **Deprecated**: `true` = source `uuid` + lookup `id`. |
+| `role_map` | dict | no (default `{}`) | Resource-project role → Rancher project role template ID. |
+| `cluster_role_map` | dict | no | Resource role → Rancher cluster role template ID; none when unset. |
+| `group_name_template` | string | no | Project group name, vars in **note A**. |
+| `cluster_group_name_template` | string | no | Cluster group name, vars in **note A**. |
+| `membership_source` | string | no | **Deprecated**: only `token` is accepted, and it changes nothing. |
 
 Defaults: `group_name_template` is `c_${cluster_id}_${rp_uuid}_${role_name}`,
-`cluster_group_name_template` is `c_${cluster_id}_cluster_${role_name}`.
+`cluster_group_name_template` is `c_${cluster_id}_${resource_uuid}_cluster_${role_name}`.
 
-**Note B — Waldur API credentials.** `waldur_api_url` / `waldur_api_token` are optional to
-the loader, but without them `pull_resource` does nothing and membership is never synced.
-The plugin strips a trailing `/api` for the SDK; use a long-lived token, not a session token.
-
-**Note C — role maps.** Roles outside `role_map` are skipped, so an empty map binds nobody.
-When `cluster_role_map` is set, the Resource-level user roles are written to every CR's
-`spec.cluster` block for cluster-wide bindings; when it is unset there are no cluster bindings.
+**Note B — Waldur API credentials.** Optional to the loader, but without them `pull_resource`
+does nothing. The plugin strips a trailing `/api` for the SDK.
 
 The settings are validated by
-`waldur_site_agent_rancher_kc_crd.schemas.RancherKcCrdBackendSettingsSchema`; a misspelt
-key is logged as a warning when the agent loads its configuration. An invalid member-identity
-combination (e.g. source `civil_number` with lookup `id`) is logged the same way and also stops
-the backend from starting, since it would grant access to nobody or to the wrong users.
+`waldur_site_agent_rancher_kc_crd.schemas.RancherKcCrdBackendSettingsSchema`; a misspelt key is
+logged as a warning when the agent loads its configuration. The settings of the removed sync
+mode (`membership_source: sync`, `keycloak_user_*`, `keycloak_use_user_id`,
+`keycloak_identity_provider`, `parent_group_name`, `import_external_members`,
+`identity_bridge_source`, `external_member_username_prefix`) stop the backend from starting, with
+a pointer to the operator's [migration runbook][runbook]: ignoring them would silently drop every
+member's access.
 
-`spec.clusterId` is resolved from each Resource's `backend_id` (1:1
-with a Rancher cluster) — there is no offering-level `cluster_id`
-setting. An empty `backend_id` raises a clear `KeyError` rather than
-silently emitting an invalid CR.
+`spec.clusterId` is resolved from each Resource's `backend_id` (1:1 with a Rancher cluster). An
+empty `backend_id` raises a clear `KeyError` rather than emitting an invalid CR.
 
-**Note A — `group_name_template` variables.** Available substitutions:
+**Note A — template variables.**
 
 | Variable | Source | Notes |
 |---|---|---|
 | `${cluster_id}` | `Resource.backend_id` | Rancher cluster ID, opaque |
-| `${role_name}` | UserRole.role_name | Pre-mapping (before `role_map`) |
-| `${rp_uuid}` | `ResourceProject.uuid` | Full 32-char hex |
-| `${rp_uuid_short}` | first 8 chars of `${rp_uuid}` | ~4B combos, collision-free; same as `cr_name` |
+| `${role_name}` | role map key | Waldur role name (before mapping) |
+| `${resource_uuid}` | `Resource.uuid` | Full 32-char hex |
+| `${rp_uuid}` | `ResourceProject.uuid` | Full 32-char hex; project scope only |
+| `${rp_uuid_short}` | first 8 chars of `${rp_uuid}` | Same as `cr_name`; project scope only |
 | `${customer_slug}` | `Resource.customer_slug` | Waldur Customer (organization) slug |
 | `${project_slug}` | `Resource.project_slug` | Waldur Project slug (parent Project; RPs have no slug) |
-| `${resource_slug}` | `Resource.slug` | Waldur Resource slug (1:1 with cluster) |
-| `${project_name}` | `ResourceProject.name` | Human-readable; may contain spaces |
-
-Default is `c_${cluster_id}_${rp_uuid}_${role_name}` — one Keycloak group
-per (cluster × project × role), matching Rancher's per-project-PRTB
-access model. The default uses `${rp_uuid}` (immutable) for stability;
-override only if you have a strong reason.
-
-**Recommended human-readable opt-in template:**
-
-```text
-c_${cluster_id}_${customer_slug}_${project_slug}_${rp_uuid_short}_${role_name}
-```
-
-Renders e.g. `c_c-m-glwxdksp_hpc-demo-org_genomics-2026_8706dd1a_project_member`.
-Stays unique per RP via `${rp_uuid_short}` while the slugs make the
-group name self-explaining in the Keycloak admin UI.
+| `${resource_slug}` | `Resource.slug` | Waldur Resource slug |
+| `${project_name}` | `ResourceProject.name` | Human-readable; may contain spaces; project scope only |
 
 **Custom-template constraints.**
 
-1. MUST include a per-project discriminator (`${rp_uuid}`,
-   `${rp_uuid_short}`, or `${project_name}`); without it, multiple
-   projects share one group and a user added to project A also gains
-   access to B, C, … via the shared group's PRTBs.
-2. Slugs (`customer_slug`, `project_slug`, `resource_slug`,
-   `project_name`) are **mutable** -- renaming the entity in Waldur
-   creates a new Keycloak group on the next reconcile and orphans the
-   old one (the operator adopts groups by name and never renames adopted
-   groups). Memberships in the old group become stale.
-3. **Switching the template after deployment** has the same effect as a
-   bulk rename: every existing CR re-renders, the operator creates fresh
-   groups, the old groups linger with their stale members. Plan a
-   one-time manual migration if you change the template against an
-   existing deployment.
-4. Keycloak's `GROUP.NAME` column is `varchar(255)`. The plugin guards
-   this at render time and raises a `ValueError` (with a hint about
-   `${rp_uuid_short}`) if the rendered name would exceed 255 chars, so
-   the operator never tries to apply a CR that Keycloak would reject
-   with HTTP 500. Stay well under by preferring `${rp_uuid_short}`
-   over `${rp_uuid}` in long templates and keeping Waldur slugs
-   reasonably short (say ≤ 50 chars each).
+1. The Keycloak mapper must render the same template.
+2. A project template MUST include a per-project discriminator (`${rp_uuid}`, `${rp_uuid_short}`
+   or `${project_name}`); without it, projects share one group and a role on project A also grants
+   B, C, … through the shared group's bindings.
+3. Slugs and `project_name` are **mutable**: renaming the entity in Waldur renames the group, and
+   the binding follows on the next cycle.
+4. Keycloak's `GROUP.NAME` column is `varchar(255)`. The plugin raises a `ValueError` at render time
+   if a name would exceed it; prefer `${rp_uuid_short}` in long templates.
 
 ---
 
@@ -793,27 +441,33 @@ group name self-explaining in the Keycloak admin UI.
 : You're on a build older than the URL fix bundled with the orphan-pruning commit. Pull latest plugin code,
   or as a workaround drop the trailing `/api/` from `waldur_api_url`.
 
-**Operator logs `WARNING User X not found in Keycloak` for every user**
-: Identity mismatch — the chosen identifier (username by default; UUID or civil code per
-  `keycloak_user_identity_source`) isn't resolvable in Keycloak. With the default username path: ensure Waldur
-  usernames map to existing Keycloak usernames. With the UUID path: align Waldur user UUIDs with the Keycloak
-  OIDC `sub`. With civil codes: check the template (country prefix) and, for attribute lookup, that the
-  attribute is declared in the realm user profile with edit permission `admin` only (the operator
-  logs `users can edit their own attribute` and refuses lookups otherwise).
+**The agent refuses to start: `membership_source: 'sync' is no longer supported`**
+: The config was written for the removed sync mode, or still carries one of its settings
+  (`keycloak_user_*`, `keycloak_use_user_id`, `keycloak_identity_provider`, `parent_group_name`,
+  `import_external_members`, ...). Follow the operator's [migration runbook][runbook], then remove
+  them.
 
-**`kubectl delete mrp` succeeds in 0s but the Rancher project remains**
-: `status.rancherProjectId` is stale; operator versions before `0.2.2` treated 404 on delete as success.
-  Upgrade the operator to `0.2.2`+ — cleanup now falls back to find-by-name.
+**A user holds a role in Waldur but has no access in Rancher**
+: Check the groups in their token (Keycloak admin → Clients → Client scopes → Evaluate). Rancher
+  reads the token at login, so a grant shows up at the next login. A group name that differs
+  from the binding's `groupName` means the mapper and the agent render different templates.
+
+**The operator creates a second Rancher project next to an existing one**
+: The existing project has no `waldur/resource_project_uuid` annotation, or another UUID. The
+  operator never adopts by name. Run the import's `apply`, or annotate the project with the
+  ResourceProject's UUID, then delete the duplicate.
+
+**A ResourceProject was removed but its Rancher project remains**
+: The tracked project no longer carries the CR's annotation (it was removed or changed), so the
+  operator left it alone. Delete it by hand if that is intended.
 
 Operator `status.conditions` to check for any CR (`kubectl describe mrp <name>`):
 
 | Condition | What `status=False` means |
 |---|---|
 | `RancherProjectReady` | Rancher create/adopt failed. Check operator log for `httpx.HTTPStatusError`. |
-| `ResourceQuotaReady` | `spec.resourceQuotas` apply failed (only emitted by operator 0.3.0+). |
-| `KeycloakGroupsReady` | Couldn't create/find parent or child KC groups. Check KC admin credentials. |
-| `RancherBindingsReady` | PRTB creation failed — usually invalid `rancherRole` in `role_map`. |
-| `MembershipSynced` | Per-user add/remove failed — see `User X not found in Keycloak` warnings. |
+| `ResourceQuotaReady` | `spec.resourceQuotas` apply failed. |
+| `RancherBindingsReady` | PRTB/CRTB creation failed — usually an unknown `rancherRole` in a role map. |
 
 ---
 
@@ -837,9 +491,9 @@ KUBE_CONTEXT=docker-desktop \
 uvx prek run --all-files
 ```
 
-`tests/` holds pure unit tests (translator, status reader, sync-report derivation,
-unmapped-role warnings, settings schema) and `test_backend_integration.py`, which only
-runs with `K8S_CRD_TEST=1` against a real cluster with the operator and CRDs installed.
+`tests/` holds pure unit tests (translator, backend, status reader, settings schema, import tool)
+and `test_backend_integration.py`, which only runs with `K8S_CRD_TEST=1` against a real cluster
+with the operator and CRDs installed.
 
 ---
 

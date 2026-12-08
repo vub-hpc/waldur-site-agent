@@ -195,9 +195,9 @@ limit, so they are left out. A total has no proxy budget to follow it either:
   with `1mo`: the proxy sets `spend` back to 0 on the 1st, so a key with a month limit keeps no
   lifetime counter to cap.
 - The proxy's `spend` is per key. Rotating a key by deleting it and minting a replacement (the
-  only way without an enterprise licence, where `/key/regenerate` is refused) starts the new key
-  at 0; an enterprise regenerate keeps the old `spend`. Waldur's total runs per resource, or per
-  key across rotations.
+  only way without an enterprise licence, where `/key/regenerate` is refused) would start the new
+  key at 0, so the agent mints it with the old key's `spend` this month; an enterprise regenerate
+  keeps the old `spend`. Waldur's total runs per resource, or per key across rotations.
 
 Waldur reads the total from its own usage records and pauses the resource or the key; the pause
 lifts only when the limit is raised or cleared. Until the next usage report (30 minutes by
@@ -270,18 +270,33 @@ command, or read from Waldur -- whichever way the key is rotated, exactly as an 
 own-limit stamp and tighter-of backstop included. Only when Waldur cannot be read does the key
 keep the settings it has on the proxy.
 
-**A key changes hands by rotation.** Waldur rotates a key whose assignee is set, changed or
-cleared (waldur/waldur-mastermind#772), carrying any limits and models the same edit set. The
-previous holder -- or any project member, while the key was unassigned -- may have revealed the
-old secret; since API usage on the key counts against its limit and its chat follows the new
-holder, the old secret has to stop working. After the rotation the agent hands the resource's
-assignees to the proxy at once, as after a create, so chat moves to the new holder without
-waiting for the next membership pass. A Waldur older than that keeps the secret on
-reassignment: there, rotate a key after reassigning it.
+**A key does not change hands.** Waldur fixes a key's assignee when the key is requested
+(waldur/waldur-mastermind#828): a key moves to someone else by requesting a key for them and
+deleting the old one. The new holder's key is a fresh mint under a new alias and starts at 0;
+the old key's usage stays on its own alias. The one rotation that touches an assignee is
+Waldur's own, when the assignee's account is deleted on an offering without key management:
+the key is rotated so the departed person's copy stops working, comes back unassigned, and
+keeps its budget like any other rotation. After every rotation the agent hands the resource's
+assignees to the proxy at once, as after a create, so chat follows without waiting for the
+next membership pass.
 
-On an open-source proxy a rotation is a delete and a mint under the same alias, so the new key
-starts with no proxy spend: its `max_budget` backstop counts from zero again. Waldur's own
-metering is not affected, since usage is attributed by alias. A key the proxy lost is minted
+On an open-source proxy a rotation is a delete and a mint under the same alias, and the new key
+keeps the old one's budget (waldur/waldur-site-agent#97):
+
+- `max_budget`: the new key is minted with the old key's `spend`, which the proxy counts against
+  it. Not on the 1st before the proxy has reset the old key, whose `spend` is then last month's.
+- Day and week windows: the proxy counts a window per key and drops a `spend` sent with one, so
+  each window is minted with its cap reduced by the slot's spend in it so far, read from
+  `/user/daily/activity` by alias. The amount is noted on the key
+  (`waldur_carried_spend_windows`), and every later budget write takes it off the same window
+  until that window resets. If the spend API cannot be read, the windows are minted as they
+  were and the rotation goes ahead.
+
+A key the proxy lost, minted back by a rotation, has no record to carry from and starts at 0.
+
+The old key's `spend` lags its last requests by the proxy's spend batch interval
+(`proxy_batch_write_at`). Waldur's own metering is not affected, since usage is attributed by
+alias, and the proxy keeps a deleted key's alias for that. A key the proxy lost is minted
 back with its own model list and limits from Waldur; if those cannot be read, it is minted
 paused with no models until an update or a resume from Waldur applies them, rather than with
 the offering's.
@@ -309,6 +324,7 @@ them are kept in the key's `metadata`:
 | `waldur_key_models` | The key's model list as Waldur sent it: `["*"]`, names, or `[]` |
 | `waldur_holder_chat_spend` | The holder's chat this month, taken off the key's `max_budget` (see [Limits](#limits)) |
 | `waldur_holder_chat_spend_windows` | The same for the day and week windows, `{period: spend}` |
+| `waldur_carried_spend_windows` | Window spend a delete-and-mint rotation carried, netted until it resets |
 
 A key's `models` on the proxy is Waldur's list resolved against the offering's `models`
 setting when the key was written, and Waldur sends nothing when that setting changes. So the
@@ -377,10 +393,10 @@ It covers the key's own budget only. Each key still carries the whole resource b
 its siblings' spend or other members' chat; the offering's *Action on usage limit* is what
 holds the resource total.
 
-Limits on `input_tokens` and `output_tokens` have no proxy field, nor have quarter, year and
-total limits. Waldur enforces them, and every key limit, from the per-key usage report: a key
-whose usage reaches its limit is paused, and resumed when it is under the limit again, at the
-latest once the limit's period resets. A total never resets, so a key paused by one resumes only
+Limits on `input_tokens`, `output_tokens` and the three input-split metrics have no proxy
+field, nor have quarter, year and total limits. Waldur enforces them, and every key limit, from the per-key
+usage report: a key whose usage reaches its limit is paused, and resumed when it is under the
+limit again, at the latest once the limit's period resets. A total never resets, so a key paused by one resumes only
 when the limit is raised or cleared.
 
 ### Models
@@ -405,14 +421,15 @@ model in it.
 each day of it instead, every day of the month so far, zeros included. API usage lands on the key it was
 served on, whatever address the request carried. On an offering with a chat surface, a
 person's chat usage lands on the key assigned to them (see below). Chat usage from someone with
-no key assigned now -- their key was deleted or reassigned this month, say -- lands on
+no key assigned now -- their key was deleted this month, say -- lands on
 `<backend_id>-unassigned`, which is no key: Waldur holds none by that name, so it counts
 against no key's limit and the agent leaves it out of the per-key report.
 Either way the keys of a resource sum to its total.
 
-A person's chat for the whole month counts against the key stamped on them **now**, so
-reassigning or deleting a key mid-month moves that month's chat with it: the new holder's
-chat lands on the key, the previous holder's leaves it. A key paused at its limit by chat
+A person's chat for the whole month counts against the key stamped on them **now**, so a key
+that loses its holder mid-month -- the key is deleted, or its assignee's account is, which
+leaves it unassigned -- loses that month's chat, and a key requested for the person later in
+the month takes all of it. A key paused at its limit by chat
 can come back under it that way, and Waldur then resumes it. Reported per day, the days that
 chat left are set back to zero, so the key's day and week usage drop at once, but Waldur never
 lowers a key's month figure within the month: a key paused at its month limit stays paused
@@ -435,6 +452,154 @@ Optional, and off unless the offering's `backend_settings` carry an `openwebui:`
 It turns the offering from "API keys" into "API keys **and** a chat product", with usage
 from both surfaces billed to the same Waldur resource — the thing the customer actually
 asks for when they say they want to see one number.
+
+### Deployment checklist
+
+Everything the identity provider, LiteLLM, Open WebUI and Waldur must agree on, in the
+order it is set up. Items that have a section explaining them link to it; the sections
+below carry the reasoning, this list the settings. It assumes chat by project membership
+with `account_provisioning: sso`; the differences for
+[chat that follows the key](#chat-that-follows-the-key) are marked.
+
+**Identity provider.** Waldur and Open WebUI sign people in through the **same** OIDC
+provider, as two clients of it. The agent takes a person's address from their Waldur
+user's email and Open WebUI stores the `email` claim of their login, so the claim has to
+be present and has to be the address Waldur holds. How the provider itself is set up is
+out of scope here. See [Running behind an identity
+provider](#running-behind-an-identity-provider-sso).
+
+**LiteLLM proxy.**
+
+1. Map the forwarded header onto the user, as in
+   [How the two systems are married](#how-the-two-systems-are-married), and keep personal
+   key creation to admins, as in
+   [What a member can do on the proxy itself](#what-a-member-can-do-on-the-proxy-itself):
+
+   ```yaml
+   general_settings:
+     user_header_mappings:
+       - header_name: X-OpenWebUI-User-Email
+         litellm_user_role: internal_user
+   litellm_settings:
+     key_generation_settings:
+       personal_key_generation:
+         allowed_user_roles: ["proxy_admin"]
+   ```
+
+   `litellm_user_role: internal_user` only selects the mapping the proxy reads; it gives
+   nobody that role. If the proxy's admin UI also signs people in through the identity
+   provider, have the provider send no LiteLLM role for project members, or map them to
+   `internal_user_viewer`: a provider that says `internal_user` hands a member key creation
+   back on every UI login.
+
+2. Create the **shared key** Open WebUI calls the proxy with. The plugin neither creates
+   nor manages it, so it is the operator's. In the LiteLLM admin UI (`/ui`; by default the
+   user `admin` with the master key as password), open **Virtual Keys** → **Create New
+   Key**:
+
+   - **Owned By**: You.
+   - **Key Name**: `openwebui-shared`. This is the key's alias, see below.
+   - **Models**: empty, which allows every model.
+   - Under **Optional Settings**, leave **Max Budget (USD)**, **Tokens per minute Limit
+     (TPM)**, **Requests per minute Limit (RPM)** and **Tokens per day Limit (TPD)** empty.
+
+   **Create Key** shows the generated value once ("Save your Key"); it goes into Open
+   WebUI's connection below. To script it instead:
+
+   ```bash
+   curl -X POST "$LITELLM_URL/key/generate" -H "Authorization: Bearer $LITELLM_MASTER_KEY" \
+     -H 'Content-Type: application/json' -d '{"key_alias": "openwebui-shared"}'
+   ```
+
+   - Give it an alias (Key Name) that does **not** end in `-<digits>` (`openwebui-shared`,
+     not `openwebui-shared-2`). The plugin recognises the keys it minted by that suffix
+     alone, and [usage billing](#how-chat-usage-is-billed) skips chat served on such a key,
+     so a shared key aliased that way leaves every person's chat unbilled.
+   - A budget or rate limit on it, or on a user it belongs to, caps chat for **everyone** on
+     the instance at once, every tenant together: chat requests are checked against the
+     shared key and its owner, never the person (see "What that header does" below).
+     Limits come from Waldur instead: the resource's spending limits (report, then pause,
+     for every member at once), or per person only through their assigned key in
+     [chat that follows the key](#chat-that-follows-the-key).
+   - Through the API, a key value you pick yourself (`"key"`) must start with `sk-` and be
+     at least 16 characters long, or LiteLLM refuses it. The UI always generates one.
+
+**Open WebUI**, environment variables. None of these can be changed in the admin settings
+by default, so they are set on the container:
+
+```text
+# Bill each request to the person signed in
+ENABLE_FORWARD_USER_INFO_HEADERS=true
+# Models for everyone; set false for chat that follows the key
+BYPASS_MODEL_ACCESS_CONTROL=true
+# Sign-in through the identity provider; SSO logins create accounts
+OPENID_PROVIDER_URL=https://idp.example.org/realms/<realm>/.well-known/openid-configuration
+OAUTH_CLIENT_ID=<client id>
+OAUTH_CLIENT_SECRET=<client secret>
+OAUTH_SCOPES=openid email profile
+OPENID_REDIRECT_URI=https://chat.example.org/oauth/oidc/login/callback
+ENABLE_OAUTH_SIGNUP=true
+```
+
+- `ENABLE_FORWARD_USER_INFO_HEADERS` must be set before the first chat: without it no
+  request carries the person's address and chat goes unbilled.
+- The OIDC settings appear under Settings → Admin → **Authentication** → **OAuth / OIDC**,
+  greyed out: they are read from the environment on every start. Only with
+  `ENABLE_OAUTH_PERSISTENT_CONFIG=true` can they be edited there, and a provider change
+  then needs a restart.
+
+Then, in this order:
+
+1. **Create the admin account** before anyone else can reach the URL. The first account
+   becomes an administrator the agent can never manage, see [Running behind an identity
+   provider](#running-behind-an-identity-provider-sso).
+2. As that admin, open the user menu → **Settings**, and under **Admin**:
+   - **Authentication** → **User Access**: **Default User Role** `pending`, **API Keys**
+     on. **Save**. Check that **New Sign Ups** is off: Open WebUI turns it off itself when
+     the first account signs up, so it only needs switching back if someone enabled it.
+   - **Connections** → **OpenAI API**: **Add Connection** (or **Configure** the existing
+     one) with **URL** `https://litellm.example.org/v1`, **Auth** Bearer and **API Key** the
+     shared key. **Save**.
+3. Under **Settings** → **Account** → **API keys**, press **Show**, then **Create new secret
+   key** under **API Key**. That value is the agent's `openwebui.api_token`. Not the **JWT
+   Token** above it, which expires, see
+   [What the Open WebUI deployment must have](#what-the-open-webui-deployment-must-have).
+
+- **For an unattended deployment** the same settings can be given to the first start
+  instead: `ENABLE_SIGNUP=false`, `DEFAULT_USER_ROLE=pending`, `ENABLE_API_KEYS=true`,
+  `OPENAI_API_BASE_URL` and `OPENAI_API_KEY`. With the default
+  `ENABLE_PERSISTENT_CONFIG=true` Open WebUI copies each of them (and `DEFAULT_GROUP_ID`)
+  into its database on the first start that finds it missing there, and ignores the
+  variable from then on. That is the first boot for these; a setting a later Open WebUI
+  release introduces is copied on the first start after the upgrade, from whatever the
+  environment holds then. So on a running instance they change only in the admin
+  settings or the admin API. Starting with
+  `ENABLE_PERSISTENT_CONFIG=false` makes the environment authoritative instead, and loses
+  whatever is changed in the admin settings at the next restart.
+- **Chat that follows the key** also needs the offering's `models` setting,
+  `DEFAULT_GROUP_ID` empty (Authentication → **Default Group** None), group sync from the
+  identity provider off, and the task models unset. See [its list](#chat-that-follows-the-key).
+
+Labels verified against Open WebUI 0.13.3 and LiteLLM 1.109.1.
+
+**Waldur offering.** Set the offering's `plugin_options` listed in
+[What the Waldur offering must have](#what-the-waldur-offering-must-have), and
+`action_on_usage_limit: pause` with spending limits on `token_cost`, as in
+[Limit enforcement](#limit-enforcement); without it the uncapped shared key leaves chat
+with no limit anywhere.
+
+**Site agent.** Add the `openwebui:` block under the offering's `backend_settings` (see
+[Chat surface settings](#chat-surface-settings-openwebui-nested-under-the-management-settings)),
+configure the backends as in [Composed offering](#composed-offering-both-backends)
+(`order_processing_backend` and `membership_sync_backend: litellm`, `reporting_backend:
+litellm-usage`), and run the `order_process`, `membership_sync` and `report` modes. A
+person who signs in to Open WebUI for the first time stays `pending` until the next
+membership sync (5 minutes by default), which opens the account if they are entitled to
+chat. Under STOMP membership sync a first sign-in sends no message, so it waits for the
+resource status reconciliation instead
+(`WALDUR_SITE_AGENT_RESOURCE_STATUS_RECONCILIATION_MINUTES`, 60 by default). A resource
+that holds no API keys is the exception for now: the pass that opens the account stops
+before it on such a resource, so its members stay `pending` until it has a key.
 
 ### How the two systems are married
 
@@ -493,6 +658,75 @@ Two consequences are built into the backend:
   there would destroy the person's conversations over an unpaid invoice. Restore
   re-enables a demoted account and creates nothing that is not already there.
 
+### What a member can do on the proxy itself
+
+Members are created with LiteLLM's `internal_user_viewer` role. A viewer can sign in to the
+LiteLLM admin UI and read, but cannot create, edit or delete keys there. The role members got
+before, `internal_user`, can mint keys of its own from the UI: keys with no budget and every
+model, which Waldur never sees and so cannot bill, pause, rotate or revoke, and which outlive
+the member's removal. That only matters once members can sign in to the UI, for example when
+the operator enables UI SSO against the same identity provider, but the plugin does not rely on
+that never happening. The forwarded-header mapping above writes the address onto the request
+without reading the role, so chat attribution works the same for a viewer.
+
+**Upgrading.** Records created as `internal_user` by an earlier agent are switched to
+`internal_user_viewer` the first time the management backend lists the proxy's users after
+the upgrade (normally the next membership pass), one `/user/update` each, and the member's
+existing UI session loses key creation at once. That covers every record the plugin has
+stamped with ownership, released ones included, and a record claimed on an add is switched
+too, if it is an `internal_user`. The agent never changes any other role: an admin who is
+also a project member keeps their role, and so does an `internal_user` an admin made by
+hand, which the agent refuses rather than adopts.
+
+The switch is **one-way for older agents**: they list only `internal_user`, so to them every
+viewer is gone. An older reporting agent then bills no chat usage, and an older management
+agent re-adopts every member on every pass without changing the role back. Upgrade the
+management and reporting agents sharing a proxy together, and before rolling one back, set
+the members back with `/user/update` (`{"user_id": ..., "user_role": "internal_user"}`).
+
+A member whose record carries an admin role (`proxy_admin` and the like) is outside both
+member roles, so it never appears in the listing: the membership diff adopts it again on
+every pass, and its chat usage is not attributed to the resource. Give project members a
+member role on the proxy, or keep admins out of chat-enabled projects.
+
+Keys the plugin mints carry `key_type: llm_api`, which the proxy stores as `allowed_routes:
+["llm_api_routes"]`: they can call models, and every management route answers 403. Keys minted
+before carry no `key_type`. They carry no `user_id` either, and that already keeps them off the
+management routes (401/403). The agent does not rewrite them. They pick up the restriction when
+next re-minted: a rotation by delete-and-mint does that, but an in-place `/key/regenerate`
+(enterprise licence) keeps the key's old routes. Such a key can call no info route either,
+so a client that reads its own spend from `/key/info` gets 403; `/v1/models` and `/model/info`
+still answer. If the proxy sets `default_key_generate_params.allowed_routes` to a list that
+contains `llm_api_routes`, that list is stored instead.
+
+**Keys a member minted themselves still work.** The switch stops new keys, not old ones:
+LiteLLM lets every non-admin role, the viewer included, call the model routes, so a key a
+member minted while they were an `internal_user` keeps calling models, uncapped and unbilled.
+Each time the agent switches a member it lists the keys that member owns (`/key/list?user_id=`)
+and logs a warning for each with its token hash. The plugin's own keys carry no `user_id`, so
+everything in those warnings was minted by someone else. The agent does not revoke them --
+they were never Waldur's -- so review the warnings after the upgrade and delete what is not
+wanted with `POST /key/delete` (`{"keys": ["<token hash>"]}`).
+
+**SSO can hand the role back.** On every UI SSO login LiteLLM takes the role from the identity
+provider when the provider sends a valid one, over the role stored on the proxy: the claim named
+by `GENERIC_USER_ROLE_ATTRIBUTE` (default `role`), `role_mappings` including its
+`default_role`, or `jwt_litellm_role_map` with `sync_user_role_and_teams`. A provider that says
+`internal_user` gives a member key creation back until the agent's next listing switches them
+again, and a key minted in between survives that. Send no LiteLLM role for project members
+(LiteLLM then keeps the stored one, and creates new SSO users as viewers), or map them to
+`internal_user_viewer`. To close the gap whatever the provider sends, also restrict personal
+keys to admins in the proxy config:
+
+```yaml
+litellm_settings:
+  key_generation_settings:
+    personal_key_generation:
+      allowed_user_roles: ["proxy_admin"]
+```
+
+This does not touch the agent, which mints its keys with an admin token.
+
 ### One entitlement per person
 
 A LiteLLM `user_id` is global and here it is an address, so usage arriving under an
@@ -508,9 +742,13 @@ resource can claim the address — the move is then a new period, not a takeover
 
 That makes the offering responsible for enforcing one chat-enabled resource per person
 at order time. The plugin can refuse the second claim; it cannot choose which should win.
-A record with **no** owner stamped on it is adopted instead of refused — it is either a
-user an admin added by hand or one left by an interrupted add, and refusing would leave
-a resource unable to provision its own member.
+A record with **no** ownership stamped on it is refused too. The plugin never wrote it:
+it is a user an operator added by hand, or one the proxy made itself. Adopting it put it
+on the plugin's books, released with the member and deleted once the retention window
+passed. Delete it on the proxy and the next membership sync creates the plugin's own.
+Users the plugin creates carry `waldur_created: true`, and only those are ever deleted
+when they expire. A hand-made user that an older agent already adopted is released but
+kept.
 
 ### What the Waldur offering must have
 
@@ -529,18 +767,49 @@ generates automatically — `waldur_username` or `identity_claim`. Leave it unse
 integration appears to work for whoever was set up by hand and silently does nothing for
 everyone who joins later.
 
-The agent logs a warning naming every team member skipped this way, so the condition is
-visible in the sync log rather than only in the absence of an account.
+The agent names every team member skipped this way in a DEBUG-level line of the sync
+log, so the condition shows there once debug logging is on, rather than only in the
+absence of an account.
+
+Set `service_provider_can_create_offering_user: true` in the same `plugin_options`. The
+username policy decides what an offering user is called; this option decides whether
+Waldur creates new ones, and it applies under every policy, not only
+`service_provider`. Without it, adding someone to the project creates no offering user.
+Membership sync still sees the project's members, but none of the new ones has an
+offering user, so it skips them and none of them — including the person who placed the
+order — gets a chat account. It reaches further than new members: while the option is
+off, Waldur hides every offering user of the offering from a non-staff token, so an agent
+running as an offering manager cannot see even the ones made by hand, and fails to
+provision those members too. The agent does not check this option under the other
+policies, so the only line naming the skipped people is the same DEBUG line as above,
+and its hint points at
+`username_generation_policy` even when that is already set.
+
+Waldur creates offering users in Celery tasks: when a member gets a project role, when
+the project gets a resource, and in a daily resync. A Waldur without a running worker
+therefore shows the same symptom. From Waldur 8.1.4, turning the option on later also
+creates the missing offering users for projects that already hold a resource; the next
+membership sync then picks them up.
+
+These are the offering's settings in Waldur (its `plugin_options`), not the agent's
+configuration file:
+
+```yaml
+plugin_options:
+  username_generation_policy: waldur_username
+  service_provider_can_create_offering_user: true
+```
 
 ### Account provisioning
 
 - **`sso` (default)** — the agent creates nothing; the identity provider creates the
   account on first login with the address it asserts. The agent still **re-enables** a
   previously demoted account, because an SSO login into one does not restore it, and
-  still revokes.
-- **`managed_password`** — the agent creates the account through
-  `POST /api/v1/auths/add` with the operator-supplied `initial_password`, mirroring what
-  an admin does by hand today.
+  still revokes. It takes any account under a member's address as theirs, so it
+  **requires `ENABLE_SIGNUP=False`** (see *Which accounts the agent acts on*).
+- **`managed_password`**: the agent creates the account through
+  `POST /api/v1/auths/add`, mirroring what an admin does by hand today. The password is
+  **derived per person** from the operator's `password_secret`, see below.
 
 `sso` is the target state: it removes password minting, transport and storage from
 Waldur entirely, and makes the address match structural rather than coincidental. It has
@@ -548,9 +817,174 @@ been verified end to end against real Keycloak — see [Running behind an identi
 provider](#running-behind-an-identity-provider-sso), which also carries the deployment
 requirements that come with it.
 
-`managed_password` exists because that is where most deployments start — Waldur has no
-encrypted channel to hand a password to an end user, so one initial secret is shared by
-every account it creates and the person is expected to change it on first login.
+`managed_password` exists because that is where most deployments start. Giving every
+account the same `initial_password` let any member sign in as any other who had not
+changed it, and Open WebUI does not force a change on first login. So each account now
+gets `HMAC-SHA256(password_secret, address)`, and a person told their own password
+cannot compute anyone else's.
+
+**Members find their password in Waldur.** After creating an account, the agent stores
+its password on the member's offering user, encrypted. The member reveals it from their
+offering accounts in the portal; nobody else can, not even staff, who would have to
+impersonate them. It is the **initial** password: a change the member makes in Open
+WebUI never reaches Waldur, so after one the stored value no longer works, and a member
+who forgets the new one needs an Open WebUI admin to reset it. The agent stores a
+password only for accounts it created itself. An account it bound (IdP-backed, or made
+by an older agent with the shared password) has a password the agent never knew, so
+Waldur shows none. The agent sends a password on each membership pass until Waldur
+holds it, so a failed send is retried. A Waldur too old to store one is sent nothing.
+
+Operators can still print a password with the CLI the plugin installs, for a Waldur that
+cannot store it or to answer a support request:
+
+```bash
+waldur-litellm-chat-password ada@example.org     # prompts for password_secret
+# ada@example.org   <24 characters>.Wa1
+```
+
+It reads the secret from `WALDUR_OPENWEBUI_PASSWORD_SECRET` instead when that is set.
+The prompt keeps the secret out of shell history.
+
+`password_secret` must be a **new random value that has never been shown to anyone**.
+The derivation is public, in this README and in the CLI, so anyone who knows the key can
+compute every password. That is why the old `initial_password` is no longer used:
+every member was told it. An offering that still sets only `initial_password` fails at
+startup until `password_secret` is set.
+
+Accounts that already exist keep the password they have, because the agent never resets
+one. The password ends in `.Wa1` so it passes
+Open WebUI's default `PASSWORD_VALIDATION_REGEX`; the 24 characters before that suffix
+hold the secret part.
+
+**`managed_password` requires `ENABLE_SIGNUP=False`** on Open WebUI. Under it the agent
+never gives access to an account it did not create (see below). With signup on, though,
+anyone can register a member's address before the member is provisioned. That account
+then holds the address, and the member cannot get an account at all.
+
+#### Which accounts the agent acts on
+
+The agent finds an account by email, and an email proves nothing on its own. So it
+records the id of the account it creates (or adopts) on the person's LiteLLM user, as
+`waldur_openwebui_id`. It **promotes, adds to model groups or deletes only that
+account**. An account under the member's address that the agent has no record of is
+adopted as follows.
+
+**Under `sso`, it is always adopted** (any `user` or `pending` account), including the
+new account after an earlier removal deleted the old one. The identity provider makes
+every account there, and accounts from LDAP or trusted-header sign-in carry no field
+that says so, so there is nothing finer to check. This **requires `ENABLE_SIGNUP=False`**
+under `sso` too: with the password form open, anyone could register a member's address
+and be given the member's entitlement.
+
+**Under `managed_password`, it is adopted only when its origin vouches for the address:**
+
+- **the identity provider created it.** Open WebUI made it at an OIDC login or through
+  SCIM (`oauth`, `oauth_sub` or `scim` set on the account). With
+  `OAUTH_MERGE_ACCOUNTS_BY_EMAIL` on, a password account someone registered earlier
+  gains `oauth` at the owner's first OIDC login while its registrant still knows the
+  password, which is one more reason to keep `ENABLE_SIGNUP=False`.
+- **it predates `bind_accounts_created_before`**, and the person held the entitlement
+  before that date too: the upgrade path, see below.
+
+Under `managed_password`, any other account, whether self-registered or made by hand,
+is left alone. The add then fails for that member and is retried on every pass. Each retry claims and then gives
+back their LiteLLM user, and creates and deletes that user if the agent made it, so the
+log shows the attempt on every pass. That way they get chat as soon as the account is
+dealt with: delete it if it is not the member's, or bind it to them (below). An account
+with an elevated role (`admin`) is left alone without failing the add. A record that names an account
+which still exists is kept after its retention window, because nothing else says the
+account is the person's.
+Taking access *away* needs no record: on removal or pause, any `user`/`pending` account
+under the address is demoted, since that ends access the person is no longer entitled
+to and can be reversed. Only deletion (`delete_accounts_on_removal`) is held to the
+record. Under `managed_password`, an unrecorded account is demoted instead of deleted.
+Under `sso` every `user`/`pending` account under the address is adopted, so with
+deletion on, removal deletes whatever account holds the member's address.
+
+Addresses are compared after NFKC normalisation and casefolding, so `ａda@…` (fullwidth)
+and `ada@…` are one address. Two Open WebUI accounts that fold to the same address are
+refused, and neither is picked.
+
+#### Upgrading an offering that already has accounts
+
+Accounts the agent created before this version have no record, so it would not promote
+them on restore or add them to model groups. Under `managed_password`, upgrade like this:
+
+1. **Set `password_secret`** to a new random value, never the old `initial_password`.
+2. **Set `bind_accounts_created_before`** to the moment you upgrade, for example
+   `"2026-11-14T15:00:00Z"`. A bare date means midnight UTC at its start, so accounts
+   the old agent made earlier that day would not count. A member's existing account is
+   then adopted the first time the agent meets it, but only if the account was created
+   before that moment *and* the member was provisioned before it too: by an agent older
+   than this version, or by this one on an earlier day than the cutoff's. That rules out
+   an account registered after the upgrade, and one registered before it for someone
+   provisioned only afterwards. You can leave the setting in place.
+3. **Reset the passwords of existing accounts.** Every account the old agent made still
+   opens with the old shared `initial_password` until its owner changes it, and the
+   agent never resets a password. In Open WebUI's admin panel, set each such account's
+   password to the one `waldur-litellm-chat-password` prints and hand it out, or ask
+   members to change theirs.
+4. **Audit the accounts.** A `pending` account someone registered before the upgrade,
+   under the address of a member provisioned before it too, cannot be told apart from
+   one the old agent made, and is adopted. The old agent would already have promoted
+   it. An account the old agent promoted and put in model groups but the new one
+   does not adopt keeps its role and groups until the member is removed.
+5. **Bind the accounts of members whose record is gone.** Agents from before dated
+   ownership deleted a removed member's LiteLLM user, and a later prune may have done
+   the same, while the chat account was only demoted. So when such a member is
+   re-added there is no record left to show they were provisioned before the cutoff,
+   and their own account looks exactly like one someone else registered. The agent
+   refuses it: the add fails on every pass, or, where chat follows the key, the member
+   is added but has no chat. Bind the account by hand (see below) rather than deleting
+   it, which would lose their conversations.
+
+#### Binding an account by hand
+
+When an account is the member's but the agent cannot tell, record it yourself. The
+`user_id` must be the address exactly as the agent keys it (NFKC, casefolded): the first
+column `waldur-litellm-chat-password <address>` prints. Any other spelling is a
+different LiteLLM user, and the binding would never be read.
+
+**No LiteLLM user for the address yet**: create one with an empty ownership list,
+the offering username and the Open WebUI account id:
+
+```bash
+curl -X POST "$LITELLM/user/new" -H "Authorization: Bearer $LITELLM_MASTER_KEY" \
+  -H 'Content-Type: application/json' -d '{
+    "user_id": "ada@example.org", "user_email": "ada@example.org",
+    "user_role": "internal_user", "auto_create_key": false,
+    "metadata": {"waldur_ownership": [], "waldur_username": "<offering username>",
+                 "waldur_openwebui_id": "<Open WebUI account id>"}}'
+```
+
+**A LiteLLM user exists that Waldur never stamped** (its metadata has no
+`waldur_ownership` list, no `waldur_resource` and no `waldur_created`; made by hand):
+the agent refuses it whatever else it carries. Delete it (`POST /user/delete` with
+`{"user_ids": ["<address>"]}`) and use the recipe above. LiteLLM deletes the user's own
+keys with it, so move any personal key it holds first; the plugin's keys belong to no
+user and are not affected.
+
+**A LiteLLM user exists that Waldur stamped**: add `waldur_openwebui_id` to its metadata
+and change nothing else. `/user/update` replaces the metadata wholesale, and the
+ownership periods in it are what bills the member's past chat usage, so overwriting them
+with an empty list takes already-billed usage off the months the agent still reports.
+If the lookup fails or finds no user, `jq` outputs nothing, the update receives an
+empty body, which LiteLLM rejects, and nothing is written:
+
+```bash
+set -o pipefail
+curl -sfG "$LITELLM/user/info" --data-urlencode "user_id=ada@example.org" \
+    -H "Authorization: Bearer $LITELLM_MASTER_KEY" \
+  | jq -e '(if has("user_info") then .user_info else . end) | select(. != null and .user_id != null)
+           | {user_id, metadata: ((.metadata // {}) + {waldur_openwebui_id: "<Open WebUI account id>"})}' \
+  | curl -sf -X POST "$LITELLM/user/update" -H "Authorization: Bearer $LITELLM_MASTER_KEY" \
+      -H 'Content-Type: application/json' -d @-
+```
+
+A member who is not currently provisioned is claimed by the next membership sync, and
+their account is re-enabled. For a member already held open, promote the account to
+`user` in Open WebUI's admin panel; where chat follows the key, the key-assignee sync
+does it on its next pass.
 
 Removal **demotes** the account to Open WebUI's `pending` role by default rather than
 deleting it: access ends either way, and demotion keeps the person's conversations so a
@@ -560,9 +994,11 @@ resource being terminated) and never on pause.
 
 ### What the Open WebUI deployment must have
 
-Verified against `ghcr.io/open-webui/open-webui:main` on 2026-09-03. Three settings on
-the Open WebUI side are load-bearing; with any of them wrong the integration fails in a
-way that looks like a Waldur bug.
+Verified against `ghcr.io/open-webui/open-webui:main` on 2026-09-03. The full list of
+settings is in the [Deployment checklist](#deployment-checklist); these three, together
+with the account settings under [Running behind an identity
+provider](#running-behind-an-identity-provider-sso), are the ones that fail in a way that
+looks like a Waldur bug.
 
 - **`ENABLE_FORWARD_USER_INFO_HEADERS=True`** — the whole design rests on it. Without
   it every request bills to the shared key's owner and per-person attribution returns
@@ -585,8 +1021,11 @@ each model by hand, repeated whenever the proxy's model list changes.
 **`ENABLE_API_KEYS` is a persistent config**, stored in the database on first boot, after
 which the environment variable is ignored — setting it on an existing container does
 nothing. Change it through `POST /api/v1/auths/admin/config`, which requires the entire
-document, so read it and write it back. Many Open WebUI settings behave this way; treat
-env vars as first-boot defaults rather than as configuration.
+document, so read it and write it back. `DEFAULT_USER_ROLE` and `ENABLE_SIGNUP` are
+stored the same way and live in that document too; the proxy connection is stored as well,
+and changed under Settings → Admin → Connections. The
+[Deployment checklist](#deployment-checklist) lists which of the settings this integration
+needs are stored and which are not.
 
 Use an **API key**, not a session JWT, for `openwebui.api_token`: `JWT_EXPIRES_IN`
 defaults to `4w`, so an agent configured with a JWT works for a month and then fails
@@ -632,15 +1071,20 @@ because "they can still log in" otherwise reads as a failure to revoke.
 Verified against Keycloak 26.0 on 2026-09-03: an OIDC login for an address Open WebUI
 has never seen creates the account, stores **exactly** the address the `email` claim
 asserts, and lands it in `pending`; chatting is refused with 401 until the agent
-promotes it. So the address match that the whole design rests on is structural under
-SSO rather than coincidental — provided Waldur and Open WebUI authenticate against the
-same provider.
+promotes it, on its next membership sync (under STOMP, the next resource status
+reconciliation). Until then the person sees Open WebUI's
+"awaiting approval" screen, and nothing in Waldur says why. So the address match that
+the whole design rests on is structural under SSO rather than coincidental — provided
+Waldur and Open WebUI authenticate against the same provider. Re-verified against
+Open WebUI 0.13.3 on 2026-11-15.
 
-Three things about account creation that are easy to get wrong:
+Three things about account creation that are easy to get wrong (all of them in the
+[Deployment checklist](#deployment-checklist)):
 
 - **`ENABLE_OAUTH_SIGNUP` must be on.** It governs OIDC account creation, and the agent
   cannot create SSO accounts itself. `ENABLE_SIGNUP` is a *different* flag covering only
-  the password form; leaving it off is correct and does not restrict SSO.
+  the password form; leaving it off is required (the agent adopts any account under a
+  member's address) and does not restrict SSO.
 - **`DEFAULT_USER_ROLE=pending` is the real gate.** It is the only one that applies to
   every creation path — OIDC, the admin API, the password form. With it set to `user`,
   anyone the identity provider will authenticate has chat access the moment they log in,
@@ -738,9 +1182,10 @@ ends inclusive and `to: null` for the current owner:
   address too.
 - A record written before this change has only `waldur_resource`. It is read as one open
   period with no start, so a current member's usage is attributed exactly as before.
-- A record with no open period is **deleted** once its last period ended before the
-  retention window — `ownership_retention_months` calendar months, counting the current
-  one (default 12). Keep that at least as large as the agent's `reporting_periods`, or a
+- A record the agent created (`waldur_created`) with no open period is **deleted** once
+  its last period ended before the retention window (`ownership_retention_months`
+  calendar months, counting the current one; default 12), unless the chat account it
+  names still exists or cannot be looked up. Keep that at least as large as the agent's `reporting_periods`, or a
   month the agent still reports loses a removed member's chat usage. Periods older than
   the window are also trimmed from records that stay. Pruning walks every user on the
   proxy, so give every agent sharing one proxy the same setting.
@@ -781,7 +1226,7 @@ not by project membership:
 
 Who holds which key comes from Waldur: the membership sync reads the resource's keys and
 their assignees on every pass, and the key's alias is stamped on the person's LiteLLM user
-(`waldur_api_key` in its `metadata`). So a reassignment, a missed command, or an account that
+(`waldur_api_key` in its `metadata`). So a deleted key, a missed command, or an account that
 only appeared at the person's first sign-in all converge on the next membership sync. A newly
 created key's assignee is applied straight away.
 
@@ -804,7 +1249,7 @@ Two limits of this design are accepted:
 - **Per-minute limits do not apply in chat.** Chat authenticates as the shared key, which
   the proxy checks instead.
 
-What the Open WebUI deployment needs on top of the list above:
+What the Open WebUI deployment needs on top of the [Deployment checklist](#deployment-checklist):
 
 - **`BYPASS_MODEL_ACCESS_CONTROL=False`.** With it on, everyone sees every model.
 - **The offering's `models` setting.** It is the list the plugin makes groups for; without
@@ -839,13 +1284,25 @@ membership sync re-adds) when switching an offering back to chat by membership.
 | `api_token` | yes | — | Admin API token |
 | `url` | no | — | User-facing chat URL surfaced as a resource endpoint in the portal |
 | `account_provisioning` | no | `sso` | `sso` or `managed_password` |
-| `initial_password` | when `managed_password` | — | Temporary password for created accounts |
+| `password_secret` | when `managed_password` | — | New random secret each account's password is derived from |
+| `initial_password` | no | — | No longer used; was the one password given to every account |
+| `bind_accounts_created_before` | no | — | ISO date (UTC); adopt older accounts on upgrade |
 | `delete_accounts_on_removal` | no | `false` | Delete instead of demoting; removal and terminate only, never pause |
+| `shared_keys` | no (recommended) | — | Alias or hash of each key Open WebUI calls the proxy with; see below |
 | `verify_ssl` | no | `true` | Verify Open WebUI's TLS certificate |
 | `timeout` | no | `30` | Per-request timeout in seconds |
 
 Membership sync must be enabled (`membership_sync_backend: litellm`) — it is the pass
 that provisions and revokes people.
+
+`shared_keys` decides which usage under a person's address is their chat. With it set, only
+requests served on a listed key are billed by address, and taken off their key's budget; the
+same request on any other key is API usage, billed to that key's resource by alias or to no
+one. Without it, chat is told from API usage by the alias shape alone: a key whose alias does
+not end in `-<n>` counts as Open WebUI's. A shared key named like a slot (`openwebui-1`) then
+leaves all chat unbilled, and any other non-plugin key can bill a member's address through the
+`X-OpenWebUI-User-Email` header. Both backends log a warning when it is unset. Name a key with
+no alias by its hash (the `token` in `/key/list`).
 
 [BerriAI/litellm#21927]: https://github.com/BerriAI/litellm/issues/21927
 
@@ -886,8 +1343,32 @@ that provisions and revokes people.
 
 ### Usage Reporting Backend (`litellm-usage`)
 
-Read-only. Reports whichever of `input_tokens`, `output_tokens` and `token_cost` the offering
-declares, plus every component `component_metrics` maps onto one of them.
+Read-only. Reports whichever of `input_tokens`, `output_tokens`, `uncached_input_tokens`,
+`cache_read_tokens`, `cache_write_tokens` and `token_cost` the offering declares, plus every
+component `component_metrics` maps onto one of them.
+
+| Metric | LiteLLM field | What it counts |
+|---|---|---|
+| `input_tokens` | `prompt_tokens` | every input token, cached ones included |
+| `output_tokens` | `completion_tokens` | generated tokens |
+| `uncached_input_tokens` | `prompt_tokens` − the two below | input charged at the full input rate; never below 0 |
+| `cache_read_tokens` | `cache_read_input_tokens` | input served from the provider's prompt cache |
+| `cache_write_tokens` | `cache_creation_input_tokens` | input written into the provider's prompt cache |
+| `token_cost` | `spend` | the proxy's per-model USD cost, cache discounts applied |
+
+**Prompt caching.** Providers cache repeated prompt prefixes — OpenAI and Gemini automatically for
+long prompts, Anthropic when the request asks for it — and bill a cached read at a fraction of the
+input rate, a cache write at somewhat more than it. LiteLLM counts both **inside** `prompt_tokens`,
+so the two cache metrics are a part of `input_tokens`, not an addition to it, and
+`uncached_input_tokens` is the rest: 1,000 input tokens of which 600 came from cache report as
+`input_tokens: 1000`, `cache_read_tokens: 600` and `uncached_input_tokens: 400`.
+
+On the recommended [`token_cost` shape](#pricing), caching needs nothing: the proxy's `spend`
+already prices each part at the model's own cache rate, and the cache components are volume
+meters priced at 0 that show customers how much of their input the cache served. Only an offering
+that prices tokens in Waldur needs the split — see
+[Per-token prices with prompt caching](#per-token-prices-with-prompt-caching). A proxy that
+predates the cache fields reports them as 0, and `uncached_input_tokens` as the whole prompt.
 
 `component_metrics` decouples the component name from the metric it reads, which is what lets one
 spend figure be both the cap and the charge — see [Pricing](#pricing).
@@ -922,6 +1403,10 @@ from the alias and the rows are summed, so rotating a key does not split a tenan
 resource used across several days and several keys is billed for all of it.
 
 ## Pricing
+
+**Prices live in LiteLLM, not in Waldur.** Set each model's prices in the proxy's cost map, bill
+`token_cost` at **1.0** (or a markup), and price every token component at **0**. Price tokens in
+Waldur only when every model on the offering costs the same per token.
 
 Sell inference the way the proxy prices it: per model. This is the shape the
 [configuration example](#composed-offering-both-backends) uses, and the one to start from even
@@ -1011,11 +1496,11 @@ working unchanged:
 > drives `action_on_usage_limit: pause`, and `billing_usage.py` ignores it for invoicing.
 
 Reading `component_metrics`: the **left** side is the component name, which is the offering's own
-and means nothing to the plugin. The **right** side is the metric, and only three values are
-accepted — `input_tokens`, `output_tokens`, and `token_cost`, which is LiteLLM's per-model USD
-spend (its `spend` field). Anything else raises at startup. The mapping *adds* to the name-based
-default: a component called `input_tokens`, `output_tokens` or `token_cost` is metered whether or
-not it appears here. Without the line for `inference_cost`, it reports zero forever.
+and means nothing to the plugin. The **right** side is the metric, and only the six in the
+[metrics table](#usage-reporting-backend-litellm-usage) are accepted — `token_cost` being
+LiteLLM's per-model USD spend (its `spend` field). Anything else raises at startup. The mapping
+*adds* to the name-based default: a component named after a metric is metered whether or not it
+appears here. Without the line for `inference_cost`, it reports zero forever.
 
 **Moving an offering off it.** `inference_cost` is fed from the proxy's spend, so its spending
 limits reach the keys as `token_cost`'s would, and the offering can move without renaming
@@ -1035,7 +1520,35 @@ New offerings start from the single-component shape above.
 - **No cap.** `token_cost` as above with no spending limit periods offered: billing is per
   model, the keys carry no `max_budget`, and `action_on_usage_limit: pause` has nothing to act on.
 - **One rate per token.** Price `input_tokens` and `output_tokens` on the plan. Right only when
-  every model on the offering costs the same per token.
+  every model on the offering costs the same per token, **and** no prompt is served from the
+  cache: `input_tokens` counts cached tokens too, so its rate is charged on every one of them.
+  With caching, use the shape below.
+
+#### Per-token prices with prompt caching
+
+Only for an offering whose models all cost the same per token; otherwise bill `token_cost` at
+**1.0** as above, which already applies each model's cache discount.
+
+A cache read usually costs a fraction of a fresh input token (LiteLLM's
+`cache_read_input_token_cost` against `input_cost_per_token`). An agentic or RAG workload can
+send most of its prompt from the cache, so a single input rate on `input_tokens` over-bills it
+several times over. Declare the split instead and price each part:
+
+```yaml
+    backend_components:
+      uncached_input_tokens: { measured_unit: "tokens", accounting_type: "usage", label: "Input tokens" }
+      cache_read_tokens:     { measured_unit: "tokens", accounting_type: "usage", label: "Cached input tokens" }
+      output_tokens:         { measured_unit: "tokens", accounting_type: "usage", label: "Output tokens" }
+```
+
+| Component | Price |
+|---|---|
+| `uncached_input_tokens` | the model's input price per token |
+| `cache_read_tokens` | the model's cache-read price per token |
+| `output_tokens` | the model's output price per token |
+
+Add `cache_write_tokens` at its own rate if the upstream bills cache writes (Anthropic does;
+vLLM and SGLang do not); without it, cache writes are in neither component and go unbilled.
 
 ## Configuration
 
@@ -1096,8 +1609,10 @@ offerings:
         api_url: "https://chat.example.com"
         api_token: "owui-admin-token"
         url: "https://chat.example.com"
-        account_provisioning: "sso"          # or "managed_password" + initial_password
+        account_provisioning: "sso"          # needs ENABLE_SIGNUP=False; or "managed_password" + password_secret
+        # bind_accounts_created_before: "2026-11-14"   # upgrade: adopt accounts made before this
         delete_accounts_on_removal: false
+        shared_keys: ["openwebui"]           # the alias (or hash) of Open WebUI's key
 
     # Per-model pricing, capped by the customer's spending limits on token_cost; see
     # Pricing for what to price each at on the plan.
@@ -1214,9 +1729,38 @@ using it would reintroduce the hash → alias map.
   read as truthy/falsy rather than compared against `False`.
 - **Aliases are globally unique**: a duplicate `key_alias` is rejected with 400. A delete frees the
   alias, which is what makes the delete-then-generate rotation fallback work.
+- **`key_type: "llm_api"` on `/key/generate` stores `allowed_routes: ["llm_api_routes"]`**
+  (1.109.1 live; the same mapping is in 1.105.1's source). Such a key answers 403 on
+  `/key/generate`, `/key/list` and `/user/new` and 200 on `/chat/completions`. `/key/update`
+  ignores `key_type` (the routes stay `[]`); `allowed_routes` works on an update. A non-admin
+  key minted **without** a `user_id` answers 401 on `/key/generate` and `/user/new` and 403 on
+  `/key/list` whatever its routes, and a `proxy_admin` key minting without a `user_id` does not
+  put its own id on the new key. Verified on 1.109.1, 2026-11-19.
 - **`/health/readiness` needs no auth** and returns `{"status": "healthy", "db": "connected"}`. The
   key API is useless without the database, so `db != "connected"` is treated as down.
 - Spend rows are flushed in batches, so usage lags a live request by a few seconds.
+
+### Users
+
+- **`internal_user` can mint its own keys; `internal_user_viewer` cannot.** A key held by an
+  `internal_user` (which authenticates with the user's role, as a UI session does) gets 200 on
+  `/key/generate`, for a key with no budget and every model; a viewer's gets 401 `Only proxy
+  admin can be used to generate, delete, update info for new keys/users/teams`.
+- **`/user/update` with `user_role` takes effect at once:** the demoted user's existing key is
+  refused on `/key/generate` on the next request.
+- **`/user/list` filters on one `role`.** `role=internal_user,internal_user_viewer` matches
+  nothing, so the client walks each role separately.
+- **A viewer's existing keys still call models.** The route check lets every non-admin role
+  through to the model routes; the role only decides the management routes.
+- **SSO login overwrites the stored role** when the identity provider sends a valid LiteLLM
+  role, and keeps it otherwise; a new SSO user without one is created as
+  `internal_user_viewer` (`ui_sso.py`, `apply_user_info_values_to_sso_user_defined_values`
+  and `insert_sso_user`).
+- **`key_generation_settings.personal_key_generation.allowed_user_roles`** refuses
+  `/key/generate` for a key of the caller's own to every role not listed.
+
+Verified on 1.109.1, 2026-11-19; the SSO and route-check lines from the 1.109.1 source,
+2026-11-21.
 
 ## Tests
 

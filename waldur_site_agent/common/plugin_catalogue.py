@@ -7,7 +7,11 @@ writes it as one JSON document that Waldur vendors.
 
 Settings marked with ``plugin_schemas.SECRET`` are listed per plugin under
 ``secret_settings``: Waldur refuses to store them, and they stay in the agent's
-own configuration file.
+own configuration file. Settings marked with ``plugin_schemas.SENSITIVE`` are
+listed under ``sensitive_settings`` (and ``sensitive_component_settings`` for
+component fields): they decide where the agent connects, what it reads, writes,
+runs or installs on its host or on customers' machines, or what access it
+grants, and Waldur limits who may change them.
 """
 
 from __future__ import annotations
@@ -15,15 +19,11 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from importlib.metadata import version
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 from waldur_site_agent.common import plugin_schemas, structures, utils
-
-if sys.version_info >= (3, 10):
-    from importlib.metadata import version
-else:
-    from importlib_metadata import version
 
 # Bumped when the shape of the document changes, so Waldur can refuse one it
 # does not understand.
@@ -38,13 +38,27 @@ def secret_paths(schema: dict[str, Any]) -> list[str]:
     Nested models are followed through ``$ref``; a dict of models contributes
     ``<field>.*`` and a list of them ``<field>[]``.
     """
+    return _marked_paths(schema, "secret")
+
+
+def sensitive_paths(schema: dict[str, Any]) -> list[str]:
+    """Return the dotted paths of every property marked sensitive in a JSON Schema.
+
+    Paths take the same form as ``secret_paths``. A secret is never listed here,
+    even if marked both ways: it belongs in ``secret_settings`` only.
+    """
+    secrets = set(secret_paths(schema))
+    return [path for path in _marked_paths(schema, "sensitive") if path not in secrets]
+
+
+def _marked_paths(schema: dict[str, Any], marker: str) -> list[str]:
     defs = schema.get("$defs", {})
     found: set[str] = set()
 
     def walk(node: object, path: str, seen: frozenset[str]) -> None:
         if not isinstance(node, dict):
             return
-        if node.get("secret") is True and path:
+        if node.get(marker) is True and path:
             found.add(path)
         ref = node.get("$ref")
         if isinstance(ref, str) and ref.startswith("#/$defs/"):
@@ -67,7 +81,7 @@ def secret_paths(schema: dict[str, Any]) -> list[str]:
     return sorted(found)
 
 
-def _schema_entry(schema_class: Optional[type]) -> tuple[Optional[dict[str, Any]], Optional[str]]:
+def _schema_entry(schema_class: type | None) -> tuple[dict[str, Any] | None, str | None]:
     if schema_class is None:
         return None, None
     try:
@@ -94,6 +108,11 @@ def _plugin_entry(
         "settings_schema": settings_schema,
         "component_schema": component_schema,
         "secret_settings": secret_paths(settings_schema) if settings_schema else [],
+        "sensitive_settings": sensitive_paths(settings_schema) if settings_schema else [],
+        # Per-component fields (backend_components.<type>.<path>) marked the same way.
+        "sensitive_component_settings": (
+            sensitive_paths(component_schema) if component_schema else []
+        ),
     }
     errors = {
         key: error
@@ -143,7 +162,7 @@ def build_catalogue() -> dict[str, Any]:
     }
 
 
-def main(argv: Optional[list[str]] = None) -> None:
+def main(argv: list[str] | None = None) -> None:
     """Write the plugin catalogue as JSON to a file or stdout."""
     parser = argparse.ArgumentParser(
         description="Export the installed site agent plugins as a catalogue for Waldur"

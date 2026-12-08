@@ -7,8 +7,10 @@ pull usage back, and synchronize user memberships between instances.
 from __future__ import annotations
 
 import datetime
+import json
 import logging
-from typing import Optional
+from http import HTTPStatus
+from typing import TYPE_CHECKING, ClassVar
 from uuid import UUID
 
 from waldur_api_client.api.marketplace_provider_resources import (
@@ -16,21 +18,24 @@ from waldur_api_client.api.marketplace_provider_resources import (
     marketplace_provider_resources_set_end_date,
 )
 from waldur_api_client.api.projects import projects_partial_update
-from waldur_api_client.models.patched_project_request import PatchedProjectRequest
-from waldur_api_client.models.project import Project
-from waldur_api_client.models.resource_effective_id_request import ResourceEffectiveIDRequest
-from waldur_api_client.models.resource_field_enum import ResourceFieldEnum
 from waldur_api_client.client import AuthenticatedClient
 from waldur_api_client.errors import UnexpectedStatus
-from waldur_api_client.models.observable_object_type_enum import ObservableObjectTypeEnum
+from waldur_api_client.models.observable_object_type_enum import (
+    ObservableObjectTypeEnum,
+)
 from waldur_api_client.models.oecd_fos_2007_code_enum import OecdFos2007CodeEnum
 from waldur_api_client.models.order_state import OrderState
-from waldur_api_client.models.resource import Resource as WaldurResource
-from waldur_api_client.models.resource_end_date_request import ResourceEndDateRequest
+from waldur_api_client.models.patched_project_request import PatchedProjectRequest
+from waldur_api_client.models.project import Project
 from waldur_api_client.models.request_types import RequestTypes
+from waldur_api_client.models.resource import Resource as WaldurResource
+from waldur_api_client.models.resource_effective_id_request import (
+    ResourceEffectiveIDRequest,
+)
+from waldur_api_client.models.resource_end_date_request import ResourceEndDateRequest
+from waldur_api_client.models.resource_field_enum import ResourceFieldEnum
 from waldur_api_client.models.resource_state import ResourceState
 from waldur_api_client.types import UNSET
-
 from waldur_site_agent.backend import backends
 from waldur_site_agent.backend import utils as backend_utils
 from waldur_site_agent.backend.exceptions import BackendError, BackendNotReadyError
@@ -39,6 +44,15 @@ from waldur_site_agent.backend.structures import BackendResourceInfo
 from waldur_site_agent_waldur.client import DEFAULT_PROJECT_ROLE_NAME, WaldurClient
 from waldur_site_agent_waldur.component_mapping import ComponentMapper
 from waldur_site_agent_waldur.enums import EndDateSyncDirection, LimitSyncDirection
+from waldur_site_agent_waldur.privileged_accounts import (
+    IdentityBridgePrivilegedAccountError,
+    note_privileged_account,
+    privileged_accounts,
+)
+
+if TYPE_CHECKING:
+    import stomp.utils
+    from waldur_site_agent.common.structures import Offering
 
 logger = logging.getLogger(__name__)
 
@@ -59,16 +73,26 @@ class WaldurBackend(backends.BaseBackend):
     # project (backend_id = "{customer_uuid}_{project_uuid}"), so all resources share
     # one project membership. See BaseBackend.shared_project_membership.
     shared_project_membership = True
-    handled_resource_states = [ResourceState.OK, ResourceState.ERRED, ResourceState.CREATING]
+    handled_resource_states: ClassVar[list] = [
+        ResourceState.OK,
+        ResourceState.ERRED,
+        ResourceState.CREATING,
+    ]
 
     def __init__(
         self, backend_settings: dict, backend_components: dict[str, dict]
     ) -> None:
+        """Read the target Waldur settings and create the Waldur B client."""
         super().__init__(backend_settings, backend_components)
         self.backend_type = "waldur"
 
         # Required settings
-        for key in ("target_api_url", "target_api_token", "target_offering_uuid", "target_customer_uuid"):
+        for key in (
+            "target_api_url",
+            "target_api_token",
+            "target_offering_uuid",
+            "target_customer_uuid",
+        ):
             if key not in backend_settings:
                 msg = f"Missing required backend setting: {key}"
                 raise ValueError(msg)
@@ -82,7 +106,9 @@ class WaldurBackend(backends.BaseBackend):
         self.order_poll_interval = int(backend_settings.get("order_poll_interval", 5))
         self.user_not_found_action = backend_settings.get("user_not_found_action", "warn")
         self.role_mapping: dict[str, str] = backend_settings.get("role_mapping", {})
-        self.fetch_consented_users_only: bool = backend_settings.get("fetch_consented_users_only", False)
+        self.fetch_consented_users_only: bool = backend_settings.get(
+            "fetch_consented_users_only", False
+        )
         self.end_date_sync_direction = EndDateSyncDirection(
             backend_settings.get(
                 "end_date_sync_direction", EndDateSyncDirection.BIDIRECTIONAL
@@ -101,7 +127,7 @@ class WaldurBackend(backends.BaseBackend):
         self.component_mapper = ComponentMapper(backend_components)
 
         # Cache for resolved user UUIDs on Waldur B: local_identifier -> remote_uuid
-        self._user_uuid_cache: dict[str, Optional[UUID]] = {}
+        self._user_uuid_cache: dict[str, UUID | None] = {}
 
     # --- Abstract Method Implementations ---
 
@@ -155,7 +181,7 @@ class WaldurBackend(backends.BaseBackend):
     def sync_resource_project(
         self,
         waldur_resource: WaldurResource,
-        source_project: Optional[Project] = None,
+        source_project: Project | None = None,
     ) -> None:
         """Sync project metadata from Waldur A to the corresponding project on Waldur B.
 
@@ -241,7 +267,7 @@ class WaldurBackend(backends.BaseBackend):
     def _pre_create_resource(
         self,
         waldur_resource: WaldurResource,
-        user_context: Optional[dict] = None,
+        user_context: dict | None = None,
     ) -> None:
         """Find or create the project on Waldur B before creating the resource.
 
@@ -288,7 +314,7 @@ class WaldurBackend(backends.BaseBackend):
         self,
         waldur_resource: WaldurResource,
         resource_backend_id: str,
-        user_context: Optional[dict] = None,
+        user_context: dict | None = None,
     ) -> BackendResourceInfo:
         """Create a resource on Waldur B via a marketplace order (non-blocking).
 
@@ -371,7 +397,7 @@ class WaldurBackend(backends.BaseBackend):
                 attributes=attributes,
             )
         except UnexpectedStatus as e:
-            if e.status_code == 400:
+            if e.status_code == HTTPStatus.BAD_REQUEST:
                 error_detail = e.content.decode(errors="ignore")
                 msg = f"Target Waldur rejected order (HTTP 400): {error_detail}"
                 raise BackendError(msg) from e
@@ -419,7 +445,7 @@ class WaldurBackend(backends.BaseBackend):
         try:
             target_order = self.client.get_order(UUID(order_backend_id))
         except UnexpectedStatus as e:
-            if e.status_code >= 500:
+            if e.status_code >= HTTPStatus.INTERNAL_SERVER_ERROR:
                 raise BackendNotReadyError(
                     f"Waldur B temporarily unavailable (HTTP {e.status_code}) "
                     f"while checking order {order_backend_id}, will retry"
@@ -443,7 +469,7 @@ class WaldurBackend(backends.BaseBackend):
         self,
         waldur_resource: WaldurResource,
         **kwargs: str,
-    ) -> Optional[str]:
+    ) -> str | None:
         """Terminate resource on Waldur B via a marketplace order (non-blocking).
 
         When the resource is already ``Terminating`` on Waldur B, adopts an
@@ -539,7 +565,7 @@ class WaldurBackend(backends.BaseBackend):
 
     def set_resource_limits(
         self, resource_backend_id: str, limits: dict[str, int]
-    ) -> Optional[str]:
+    ) -> str | None:
         """Update resource limits on Waldur B via an update order (non-blocking).
 
         Returns:
@@ -574,8 +600,7 @@ class WaldurBackend(backends.BaseBackend):
             raise
 
     def get_resource_limits(self, resource_backend_id: str) -> dict[str, int]:
-        """Get resource limits from Waldur B converted to source component names.
-        """
+        """Get resource limits from Waldur B converted to source component names."""
         target_limits = self.client.get_resource_limits(resource_backend_id)
         if not target_limits:
             return {}
@@ -614,7 +639,9 @@ class WaldurBackend(backends.BaseBackend):
 
     def downscale_resource(self, resource_backend_id: str) -> bool:
         """Downscaling not directly supported via Waldur API."""
-        logger.info("Downscale not supported for Waldur federation resource %s", resource_backend_id)
+        logger.info(
+            "Downscale not supported for Waldur federation resource %s", resource_backend_id
+        )
         return True
 
     def pause_resource(self, resource_backend_id: str) -> bool:
@@ -711,7 +738,7 @@ class WaldurBackend(backends.BaseBackend):
 
     def _pull_backend_resource(
         self, resource_backend_id: str
-    ) -> Optional[BackendResourceInfo]:
+    ) -> BackendResourceInfo | None:
         """Pull resource data from Waldur B, including backend_id for effective_id sync."""
         logger.info("Pulling resource %s from Waldur B", resource_backend_id)
 
@@ -732,9 +759,7 @@ class WaldurBackend(backends.BaseBackend):
         usage = report.get(resource_backend_id)
 
         if usage is None:
-            empty_usage: dict[str, float] = {
-                comp: 0.0 for comp in self.backend_components
-            }
+            empty_usage: dict[str, float] = dict.fromkeys(self.backend_components, 0.0)
             usage = {"TOTAL_ACCOUNT_USAGE": empty_usage}
 
         return BackendResourceInfo(
@@ -768,9 +793,7 @@ class WaldurBackend(backends.BaseBackend):
             except Exception:
                 logger.exception("Failed to get usage for resource %s", resource_id)
                 # Return empty usage for this resource
-                empty_usage: dict[str, float] = {
-                    comp: 0.0 for comp in self.backend_components
-                }
+                empty_usage: dict[str, float] = dict.fromkeys(self.backend_components, 0.0)
                 report[resource_id] = {"TOTAL_ACCOUNT_USAGE": empty_usage}
 
         return report
@@ -778,7 +801,7 @@ class WaldurBackend(backends.BaseBackend):
     def _get_single_resource_usage(
         self,
         resource_id: str,
-        billing_period: Optional[datetime.date] = None,
+        billing_period: datetime.date | None = None,
     ) -> dict[str, dict[str, float]]:
         """Get usage report for a single resource from Waldur B."""
         resource_uuid = UUID(resource_id)
@@ -847,17 +870,17 @@ class WaldurBackend(backends.BaseBackend):
             resource_report[username] = source_usage
 
         # Round to 2 decimals
-        rounded_resource_report = {
+        return {
             key: {comp: round(value, 2) for comp, value in usage.items()}
             for key, usage in resource_report.items()
         }
-        return rounded_resource_report
 
     def get_usage_report_for_period(
         self, resource_backend_ids: list[str], year: int, month: int,
-        waldur_resource=None,
+        waldur_resource: WaldurResource | None = None,
     ) -> dict[str, dict[str, dict[str, float]]]:
         """Pull usage from Waldur B for a specific billing period."""
+        del waldur_resource
         billing_period = datetime.date(year, month, 1)
         report: dict[str, dict[str, dict[str, float]]] = {}
 
@@ -872,9 +895,7 @@ class WaldurBackend(backends.BaseBackend):
                     "Failed to get usage for resource %s (period %s-%s)",
                     resource_id, year, month,
                 )
-                empty_usage: dict[str, float] = {
-                    comp: 0.0 for comp in self.backend_components
-                }
+                empty_usage: dict[str, float] = dict.fromkeys(self.backend_components, 0.0)
                 report[resource_id] = {"TOTAL_ACCOUNT_USAGE": empty_usage}
 
         return report
@@ -894,8 +915,8 @@ class WaldurBackend(backends.BaseBackend):
         return source_role
 
     def _resolve_remote_user(
-        self, local_username: str, attributes: Optional[dict] = None,
-    ) -> Optional[UUID]:
+        self, local_username: str, attributes: dict | None = None,
+    ) -> UUID | None:
         """Resolve a local username to a user UUID on Waldur B.
 
         Uses the configured user_match_field to look up the user.
@@ -908,7 +929,8 @@ class WaldurBackend(backends.BaseBackend):
         if local_username in self._user_uuid_cache:
             return self._user_uuid_cache[local_username]
 
-        remote_uuid: Optional[UUID] = None
+        remote_uuid: UUID | None = None
+        privileged = False
 
         if self.user_resolve_method == "identity_bridge":
             if not self.identity_bridge_source:
@@ -916,13 +938,25 @@ class WaldurBackend(backends.BaseBackend):
                     "identity_bridge_source is required when "
                     "user_resolve_method=identity_bridge"
                 )
+            elif privileged_accounts.is_known(self.client.base_url, local_username):
+                # Already refused this cycle (possibly by the profile push):
+                # don't ask the bridge again, and don't log again.
+                privileged = True
             else:
-                remote_uuid = self.client.resolve_user_via_identity_bridge(
-                    local_username, self.identity_bridge_source,
-                    attributes=attributes,
-                )
+                try:
+                    remote_uuid = self.client.resolve_user_via_identity_bridge(
+                        local_username, self.identity_bridge_source,
+                        attributes=attributes,
+                    )
+                except IdentityBridgePrivilegedAccountError:
+                    privileged = True
+                    note_privileged_account(self.client.base_url, local_username)
         elif self.user_resolve_method == "user_field":
-            field = self.user_match_field if self.user_match_field in ("email", "username") else "username"
+            field = (
+                self.user_match_field
+                if self.user_match_field in ("email", "username")
+                else "username"
+            )
             remote_uuid = self.client.resolve_user_by_field(local_username, field)
         elif self.user_resolve_method == "remote_eduteams":
             if self.user_match_field == "cuid":
@@ -940,6 +974,16 @@ class WaldurBackend(backends.BaseBackend):
             self._user_uuid_cache[local_username] = remote_uuid
 
         if remote_uuid is None:
+            if privileged:
+                # The WARNING was logged when the refusal was first seen.
+                if self.user_not_found_action == "fail":
+                    msg = (
+                        f"User {local_username} is a staff, support or identity "
+                        "manager account on Waldur B, which the Identity Bridge "
+                        "only lets a staff caller push"
+                    )
+                    raise BackendError(msg)
+                return None
             if self.user_not_found_action == "fail":
                 msg = (
                     f"User {local_username} not found on Waldur B "
@@ -1110,7 +1154,7 @@ class WaldurBackend(backends.BaseBackend):
                     continue
 
                 source_role = user_roles.get(username)
-                target_role: Optional[str]
+                target_role: str | None
                 if source_role:
                     target_role = self._map_role(source_role)
                 else:
@@ -1220,13 +1264,13 @@ class WaldurBackend(backends.BaseBackend):
                     role_name=expected_role,
                 )
             except BackendError:
-                logger.error(
+                logger.exception(
                     "Half-applied role update for user %s on Waldur B project %s: "
                     "old role %s revoked but new role %s could not be granted",
                     username, project_uuid, current_role, expected_role,
                 )
 
-    def _get_resource_project_uuid(self, resource_backend_id: str) -> Optional[UUID]:
+    def _get_resource_project_uuid(self, resource_backend_id: str) -> UUID | None:
         """Get the project UUID for a resource on Waldur B."""
         try:
             resource = self.client.get_marketplace_resource(UUID(resource_backend_id))
@@ -1355,13 +1399,13 @@ class WaldurBackend(backends.BaseBackend):
 
     # --- End Date Sync ---
 
-    def _decide_end_date_sync_direction(
+    def _decide_end_date_sync_direction(  # noqa: PLR0911  one return per decision branch
         self,
-        a_end_date: Optional[datetime.date],
-        b_end_date: Optional[datetime.date],
-        a_updated_at: Optional[datetime.datetime],
-        b_updated_at: Optional[datetime.datetime],
-    ) -> Optional[bool]:
+        a_end_date: datetime.date | None,
+        b_end_date: datetime.date | None,
+        a_updated_at: datetime.datetime | None,
+        b_updated_at: datetime.datetime | None,
+    ) -> bool | None:
         """Decide which side wins an end_date sync per ``end_date_sync_direction``.
 
         Shared by resource and project end_date sync so both honour the same
@@ -1480,7 +1524,7 @@ class WaldurBackend(backends.BaseBackend):
         self,
         waldur_resource: WaldurResource,
         waldur_rest_client: AuthenticatedClient,
-        source_project: Optional[Project] = None,
+        source_project: Project | None = None,
     ) -> None:
         """Sync the project's end_date between Waldur A and Waldur B.
 
@@ -1561,7 +1605,7 @@ class WaldurBackend(backends.BaseBackend):
 
     def setup_target_event_subscriptions(
         self,
-        source_offering,
+        source_offering: Offering,
         user_agent: str = "",
         global_proxy: str = "",
     ) -> list:
@@ -1588,17 +1632,16 @@ class WaldurBackend(backends.BaseBackend):
             # via entry_point.load(), which re-imports this module. Importing
             # anything that transitively touches common.utils at module level
             # causes a circular import when this plugin is loaded first.
-            import json
-
-            from waldur_site_agent.common.agent_identity_management import (
+            from waldur_site_agent.common.agent_identity_management import (  # noqa: PLC0415
                 AgentIdentityManager,
             )
-            from waldur_site_agent.common.structures import Offering
-            from waldur_site_agent.common.utils import get_client
-            from waldur_site_agent.event_processing.utils import (
+            from waldur_site_agent.common.structures import Offering  # noqa: PLC0415
+            from waldur_site_agent.common.utils import get_client  # noqa: PLC0415
+            from waldur_site_agent.event_processing.utils import (  # noqa: PLC0415
                 _setup_unified_stomp_connection,
             )
-            from waldur_site_agent_waldur.target_event_handler import (
+
+            from waldur_site_agent_waldur.target_event_handler import (  # noqa: PLC0415
                 make_target_offering_user_handler,
                 make_target_order_handler,
                 make_target_resource_end_date_handler,
@@ -1662,7 +1705,12 @@ class WaldurBackend(backends.BaseBackend):
                 ),
             }
 
-            def target_router(frame, offering, agent, expose_backend_error_details=True):
+            def target_router(
+                frame: stomp.utils.Frame,
+                offering: Offering,
+                agent: str,
+                expose_backend_error_details: bool = True,
+            ) -> None:
                 try:
                     payload = json.loads(frame.body)
                 except (ValueError, TypeError):

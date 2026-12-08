@@ -7,19 +7,19 @@ import json
 import unittest
 import uuid
 from types import SimpleNamespace
-from typing import Any, Optional
+from typing import Any
 from unittest import mock
 
 import httpx
 import stomp.utils
 from waldur_api_client import AuthenticatedClient, errors
 
+from tests.fixtures import api_key_row
 from waldur_site_agent.backend.exceptions import BackendError
 from waldur_site_agent.common import resource_api_keys
 from waldur_site_agent.common import structures as common_structures
 from waldur_site_agent.common.resource_api_keys import ApiKeyCommand
 from waldur_site_agent.event_processing.handlers import on_resource_api_key_command_stomp
-from tests.fixtures import api_key_row
 
 KEYS = "waldur_site_agent.common.resource_api_keys"
 HANDLERS = "waldur_site_agent.event_processing.handlers"
@@ -61,7 +61,7 @@ def _acknowledged(mock_ack: mock.Mock, client: object = mock.sentinel.client) ->
 class TestExecuteApiKeyCommand(unittest.TestCase):
     """Each command runs on the backend first, then its own acknowledgement."""
 
-    def _execute(self, command: ApiKeyCommand, backend: Optional[mock.Mock] = None) -> mock.Mock:
+    def _execute(self, command: ApiKeyCommand, backend: mock.Mock | None = None) -> mock.Mock:
         backend = backend or _backend()
         with mock.patch(f"{KEYS}._read_resource", return_value=SimpleNamespace(paused=False)):
             resource_api_keys.execute_api_key_command(mock.sentinel.client, backend, command)
@@ -535,7 +535,9 @@ class TestWaldurRequests(unittest.TestCase):
 
         def handler(request: httpx.Request) -> httpx.Response:
             requests.append(request)
-            row = api_key_row(client_id="res-1-1", state="Deleted").to_dict()
+            row = api_key_row(
+                client_id="res-1-1", state="Deleted", spending_limits=None, effective_models=None
+            ).to_dict()
             return httpx.Response(200, json=[row])
 
         rows = resource_api_keys.list_all_api_keys(_client(handler), "res-uuid")
@@ -567,7 +569,8 @@ class TestWaldurRequests(unittest.TestCase):
 
         def handler(request: httpx.Request) -> httpx.Response:
             requests.append(request)
-            return httpx.Response(200, json=api_key_row(state="Paused").to_dict())
+            row = api_key_row(state="Paused", spending_limits=None, effective_models=None)
+            return httpx.Response(200, json=row.to_dict())
 
         resource_api_keys._acknowledge(
             resource_api_keys.marketplace_resource_api_keys_set_paused,

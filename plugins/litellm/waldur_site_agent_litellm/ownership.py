@@ -27,7 +27,6 @@ left.
 from __future__ import annotations
 
 import datetime
-from typing import Optional
 
 from .client import META_OWNERSHIP, META_RESOURCE, META_USERNAME
 
@@ -74,7 +73,7 @@ def periods_of(metadata: dict) -> list:
     return []
 
 
-def current_owner(periods: list) -> Optional[str]:
+def current_owner(periods: list) -> str | None:
     """The resource holding the open period, or None when the address is released."""
     for period in periods:
         if period[PERIOD_TO] is None:
@@ -82,7 +81,7 @@ def current_owner(periods: list) -> Optional[str]:
     return None
 
 
-def owner_on(periods: list, day: str) -> Optional[str]:
+def owner_on(periods: list, day: str) -> str | None:
     """The resource that owned the address on ``day`` (``YYYY-MM-DD``).
 
     The first period covering the day wins, so on the day of a move -- covered by both
@@ -128,6 +127,26 @@ def release(periods: list, resource: str, day: str) -> list:
     return released
 
 
+def unclaim(periods: list, resource: str, day: str) -> list:
+    """Undo a claim made on ``day``: drop ``resource``'s open period if it began then.
+
+    For an add that failed half way. Closing the period instead would leave one more
+    period per retry -- a pass every few minutes for as long as the failure lasts -- and
+    a period that began and ended on the day bills nothing the next claim would not.
+    An open period that began earlier was not this claim's; it is closed as usual.
+    """
+    kept = [
+        period
+        for period in periods
+        if not (
+            period[PERIOD_TO] is None
+            and period[PERIOD_RESOURCE] == resource
+            and period[PERIOD_FROM] == day
+        )
+    ]
+    return release(kept, resource, day)
+
+
 def retention_cutoff(day: str, months: int) -> str:
     """First day of the oldest month still reportable, ``months`` months back including this one."""
     current = datetime.date.fromisoformat(day)
@@ -150,7 +169,7 @@ def expired(periods: list, cutoff: str) -> bool:
     return bool(periods) and not trim(periods, cutoff)
 
 
-def stamp(metadata: dict, periods: list, username: Optional[str] = None) -> dict:
+def stamp(metadata: dict, periods: list, username: str | None = None) -> dict:
     """The metadata to write back: the record's own keys, with ownership replaced.
 
     ``/user/update`` replaces ``metadata`` wholesale rather than merging it, so the keys

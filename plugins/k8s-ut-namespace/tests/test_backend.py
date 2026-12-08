@@ -12,26 +12,7 @@ from waldur_site_agent_k8s_ut_namespace.backend import (
 )
 from waldur_site_agent.backend.exceptions import BackendError
 
-from conftest import MockResourceLimits
-
-
-def _make_backend(settings, components):
-    """Create a backend with mocked K8s and Keycloak clients."""
-    with (
-        patch(
-            "waldur_site_agent_k8s_ut_namespace.backend.K8sUtNamespaceClient"
-        ) as mock_k8s,
-        patch(
-            "waldur_site_agent_k8s_ut_namespace.backend.KeycloakClient"
-        ) as mock_kc,
-    ):
-        mock_k8s_instance = MagicMock()
-        mock_k8s.return_value = mock_k8s_instance
-        mock_kc_instance = MagicMock()
-        mock_kc.return_value = mock_kc_instance
-
-        backend = K8sUtNamespaceBackend(settings, components)
-        return backend, mock_k8s_instance, mock_kc_instance
+from conftest import MockResourceLimits, make_backend as _make_backend
 
 
 class TestK8sUtNamespaceBackendInit:
@@ -573,32 +554,62 @@ class TestK8sUtNamespaceBackendPullResource:
 class TestK8sUtNamespaceBackendStatusOps:
     """Tests for downscale, pause, restore operations."""
 
+    @staticmethod
+    def _cr(enabled=True, annotations=None):
+        return {
+            "metadata": {"name": "waldur-test-ns", "annotations": annotations or {}},
+            "spec": {"quota": {"cpu": "4", "enabled": enabled}},
+        }
+
     def test_downscale(self, backend_settings, backend_components):
         backend, mock_k8s, _ = _make_backend(backend_settings, backend_components)
+        mock_k8s.get_managed_namespace.return_value = self._cr()
 
         assert backend.downscale_resource("waldur-test-ns") is True
         mock_k8s.patch_managed_namespace.assert_called_once_with(
             "waldur-test-ns",
-            {"spec": {"quota": {"cpu": "1", "memory": "1Gi", "storage": "1Gi"}}},
+            {
+                "spec": {
+                    "quota": {"cpu": "1", "memory": "1Gi", "storage": "1Gi", "enabled": True}
+                },
+                "metadata": {
+                    "annotations": {
+                        "waldur.io/quota-before-pause": '{"cpu": "4", "enabled": true}'
+                    }
+                },
+            },
         )
 
     def test_pause(self, backend_settings, backend_components):
         backend, mock_k8s, _ = _make_backend(backend_settings, backend_components)
+        mock_k8s.get_managed_namespace.return_value = self._cr()
 
         assert backend.pause_resource("waldur-test-ns") is True
         mock_k8s.patch_managed_namespace.assert_called_once_with(
             "waldur-test-ns",
-            {"spec": {"quota": {"cpu": "0", "memory": "0Gi", "storage": "0Gi"}}},
+            {
+                "spec": {
+                    "quota": {"cpu": "0", "memory": "0Gi", "storage": "0Gi", "enabled": True}
+                },
+                "metadata": {
+                    "annotations": {
+                        "waldur.io/quota-before-pause": '{"cpu": "4", "enabled": true}'
+                    }
+                },
+            },
         )
 
     def test_restore(self, backend_settings, backend_components):
+        """Nothing was paused: no annotation, nothing to put back."""
         backend, mock_k8s, _ = _make_backend(backend_settings, backend_components)
+        mock_k8s.get_managed_namespace.return_value = self._cr()
 
         assert backend.restore_resource("waldur-test-ns") is True
         mock_k8s.patch_managed_namespace.assert_not_called()
 
     def test_downscale_failure(self, backend_settings, backend_components):
         backend, mock_k8s, _ = _make_backend(backend_settings, backend_components)
+        mock_k8s.get_managed_namespace.return_value = self._cr()
         mock_k8s.patch_managed_namespace.side_effect = Exception("API error")
 
         assert backend.downscale_resource("waldur-test-ns") is False

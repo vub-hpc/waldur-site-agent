@@ -13,10 +13,10 @@ from __future__ import annotations
 import logging
 import secrets
 import string
-from typing import Any, Optional
+from collections.abc import Callable
+from typing import Any, TypeVar
 
 from waldur_api_client.models.resource import Resource as WaldurResource
-
 from waldur_site_agent.backend import BackendType, backends, structures
 from waldur_site_agent.backend.exceptions import BackendError
 
@@ -38,6 +38,8 @@ _REQUIRED_SETTINGS = ("subscription_id", "tenant_id", "client_id", "client_secre
 # over from mastermind already use these ranges.
 _DEFAULT_NETWORK_CIDR = "10.0.0.0/16"
 _DEFAULT_SUBNET_CIDR = "10.0.0.0/24"
+
+T = TypeVar("T")
 
 # Azure wants 12-72 characters from three of four character classes. The
 # password is never handed out: an SSH key is what the user logs in with, and
@@ -150,7 +152,7 @@ class AzureBackend(backends.BaseBackend):
 
     def _pull_backend_resource(
         self, resource_backend_id: str
-    ) -> Optional[structures.BackendResourceInfo]:
+    ) -> structures.BackendResourceInfo | None:
         """Pull the resource without substituting zero for an unread shape.
 
         The base fills every component with 0 when the usage report omits a
@@ -169,7 +171,7 @@ class AzureBackend(backends.BaseBackend):
     def _pre_create_resource(
         self,
         waldur_resource: WaldurResource,
-        user_context: Optional[dict] = None,
+        user_context: dict | None = None,
     ) -> None:
         """Set up no prerequisites: the whole chain runs in ``create_resource``."""
         del waldur_resource, user_context
@@ -185,7 +187,7 @@ class AzureBackend(backends.BaseBackend):
     def create_resource(
         self,
         waldur_resource: WaldurResource,
-        user_context: Optional[dict] = None,
+        user_context: dict | None = None,
     ) -> structures.BackendResourceInfo:
         """Create a virtual machine and everything it needs to be reachable."""
         attributes = self._attributes(waldur_resource)
@@ -277,7 +279,7 @@ class AzureBackend(backends.BaseBackend):
         self,
         waldur_resource: WaldurResource,
         resource_backend_id: str,
-        user_context: Optional[dict] = None,
+        user_context: dict | None = None,
     ) -> structures.BackendResourceInfo:
         """Create the resource, ignoring the backend id the core suggested.
 
@@ -400,7 +402,9 @@ class AzureBackend(backends.BaseBackend):
         self._delete_if_present(network.delete_subnet, group, names.network, names.subnet)
         self._delete_if_present(network.delete_network, group, names.network)
 
-    def _open_ssh(self, location: str, names: VirtualMachineNames) -> Optional[Any]:
+    def _open_ssh(
+        self, location: str, names: VirtualMachineNames
+    ) -> Any | None:  # noqa: ANN401 - the azure-mgmt security group model
         """Create the security group that lets SSH in, when any range may use it.
 
         A public address of the Standard SKU — which is what these machines get —
@@ -425,7 +429,7 @@ class AzureBackend(backends.BaseBackend):
         ).result()
 
     @staticmethod
-    def _delete_if_present(delete: Any, *args: str) -> None:
+    def _delete_if_present(delete: Callable[..., Any], *args: str) -> None:
         """Delete an object that an older resource may never have had."""
         try:
             delete(*args).result()
@@ -459,7 +463,7 @@ class AzureBackend(backends.BaseBackend):
             raise BackendError(str(exc)) from exc
 
     @staticmethod
-    def _optional(getter: Any, *args: str) -> Any:
+    def _optional(getter: Callable[..., T], *args: str) -> T | None:
         """Fetch an object that may legitimately be gone, but re-raise anything else."""
         try:
             return getter(*args)
@@ -476,7 +480,7 @@ class AzureBackend(backends.BaseBackend):
         return dict(attributes)
 
     @staticmethod
-    def _require(value: Optional[object], what: str) -> str:
+    def _require(value: object | None, what: str) -> str:
         if value in (None, ""):
             msg = f"Azure {what} is set neither on the order nor in backend_settings"
             raise BackendError(msg)
@@ -497,10 +501,10 @@ class AzureBackend(backends.BaseBackend):
         if len(parts) != _IMAGE_REFERENCE_PARTS:
             msg = f"Azure image {image!r} is not in publisher:offer:sku:version form"
             raise BackendError(msg)
-        return dict(zip(fields, parts))
+        return dict(zip(fields, parts, strict=True))
 
     def _require_ssh_key(
-        self, attributes: dict[str, Any], user_context: Optional[dict], name: str
+        self, attributes: dict[str, Any], user_context: dict | None, name: str
     ) -> str:
         """Return the SSH key the machine will be reachable by, or refuse.
 
@@ -521,8 +525,8 @@ class AzureBackend(backends.BaseBackend):
 
     @staticmethod
     def _ssh_public_key(
-        attributes: dict[str, Any], user_context: Optional[dict]
-    ) -> Optional[str]:
+        attributes: dict[str, Any], user_context: dict | None
+    ) -> str | None:
         """Resolve the SSH key, given either literally or as a Waldur key UUID."""
         literal = attributes.get("ssh_public_key")
         if literal:
@@ -538,7 +542,12 @@ class AzureBackend(backends.BaseBackend):
             return None
         return str(public_key)
 
-    def _describe(self, virtual_machine: Any, public_ip: Any, nic: Any) -> dict[str, Any]:
+    def _describe(
+        self,
+        virtual_machine: object,
+        public_ip: object,
+        nic: Any,  # noqa: ANN401 - azure-mgmt NetworkInterface, indexed below
+    ) -> dict[str, Any]:
         """Flatten what Waldur can show about a machine into backend metadata."""
         hardware_profile = getattr(virtual_machine, "hardware_profile", None)
         private_ip = None
@@ -558,7 +567,7 @@ class AzureBackend(backends.BaseBackend):
         }
 
     @staticmethod
-    def _power_state(virtual_machine: Any) -> Optional[str]:
+    def _power_state(virtual_machine: object) -> str | None:
         """Read the power state out of the instance view, when it was expanded.
 
         Azure reports it as a status code such as ``PowerState/running``. The

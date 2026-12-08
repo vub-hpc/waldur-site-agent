@@ -4,11 +4,10 @@ from __future__ import annotations
 
 import uuid
 from enum import Enum
-from typing import Optional
 
 from pydantic import ConfigDict, Field, field_validator, model_validator
 
-from waldur_site_agent.common.plugin_schemas import SECRET, PluginBackendSettingsSchema
+from waldur_site_agent.common.plugin_schemas import SECRET, SENSITIVE, PluginBackendSettingsSchema
 
 
 # All of these derive from `str` on purpose. The backend compares them against
@@ -73,7 +72,11 @@ class AccessGroupConfig(PluginBackendSettingsSchema):
 
     model_config = ConfigDict(extra="forbid")
 
-    name: str = Field(..., description="LDAP group name (e.g., 'vpnusrgroup', 'plus')")
+    name: str = Field(
+        ...,
+        description="LDAP group name (e.g., 'vpnusrgroup', 'plus')",
+        json_schema_extra=SENSITIVE,
+    )
     attribute: str = Field(
         default="memberUid",
         description="Membership attribute: 'memberUid' (UID-based) or 'member' (DN-based)",
@@ -119,21 +122,26 @@ class ParentGroupConfig(PluginBackendSettingsSchema):
 
     model_config = ConfigDict(extra="forbid")
 
-    dn: str = Field(..., description="Full DN of the entry, e.g. 'cn=alps,ou=clusters,dc=...'")
+    dn: str = Field(
+        ...,
+        description="Full DN of the entry, e.g. 'cn=alps,ou=clusters,dc=...'",
+        json_schema_extra=SENSITIVE,
+    )
     attribute: str = Field(
         default="member",
         description="Attribute that holds the project group DNs ('member', 'uniqueMember')",
     )
-    offering_uuids: Optional[list[str]] = Field(
+    offering_uuids: list[str] | None = Field(
         default=None,
         description="Offerings whose projects this entry lists. Unset, only this "
         "agent's offering. Set it when several offerings share one entry, or each "
         "agent would remove the groups the others add.",
+        json_schema_extra=SENSITIVE,
     )
 
     @field_validator("offering_uuids")
     @classmethod
-    def validate_offering_uuids(cls, v: Optional[list[str]]) -> Optional[list[str]]:
+    def validate_offering_uuids(cls, v: list[str] | None) -> list[str] | None:
         """Each must be a UUID, with or without dashes."""
         for value in v or []:
             try:
@@ -153,6 +161,7 @@ class ProjectGroupsConfig(PluginBackendSettingsSchema):
     ou: str = Field(
         default="ou=projects",
         description="OU, relative to base_dn, the project groups are written under",
+        json_schema_extra=SENSITIVE,
     )
     object_classes: list[str] = Field(
         default_factory=lambda: ["top", "posixGroup"],
@@ -167,14 +176,16 @@ class ProjectGroupsConfig(PluginBackendSettingsSchema):
         default=ProjectGroupMembership.SYNC,
         description="'sync' adds and removes members to match Waldur; 'add_only' "
         "never removes one",
+        json_schema_extra=SENSITIVE,
     )
     on_gid_mismatch: GidMismatchPolicy = Field(
         default=GidMismatchPolicy.REPORT,
         description="An existing group of the same name with another gidNumber: "
         "'report' leaves it alone, 'adopt' renumbers it to Waldur's GID unless "
         "another entry holds that GID",
+        json_schema_extra=SENSITIVE,
     )
-    managed_marker: Optional[str] = Field(
+    managed_marker: str | None = Field(
         default=None,
         description="Deprecated and ignored: groups are no longer marked. Accepted so "
         "that existing configurations still load",
@@ -184,7 +195,7 @@ class ProjectGroupsConfig(PluginBackendSettingsSchema):
         description="Entries that list the DN of each project group whose project "
         "has a resource on the offering",
     )
-    organization_description: Optional[str] = Field(
+    organization_description: str | None = Field(
         default=None,
         description="Template of a description value naming the project's "
         "organization, e.g. 'organization={slug}'. Unset, nothing is written. Kept in "
@@ -194,7 +205,7 @@ class ProjectGroupsConfig(PluginBackendSettingsSchema):
 
     @field_validator("organization_description")
     @classmethod
-    def validate_organization_description(cls, v: Optional[str]) -> Optional[str]:
+    def validate_organization_description(cls, v: str | None) -> str | None:
         """Exactly one ``{slug}`` placeholder, so the value can be found again."""
         if v is not None and v.count("{slug}") != 1:
             msg = "organization_description must contain {slug} exactly once"
@@ -230,27 +241,58 @@ class LdapSettingsSchema(PluginBackendSettingsSchema):
     model_config = ConfigDict(extra="allow")
 
     # Connection
-    uri: str = Field(..., description="LDAP server URI (e.g., 'ldap://ldap.example.com')")
-    bind_dn: str = Field(..., description="DN to bind as (e.g., 'cn=admin,dc=example,dc=com')")
+    uri: str = Field(
+        ...,
+        description="LDAP server URI (e.g., 'ldap://ldap.example.com')",
+        json_schema_extra=SENSITIVE,
+    )
+    bind_dn: str = Field(
+        ...,
+        description="DN to bind as (e.g., 'cn=admin,dc=example,dc=com')",
+        json_schema_extra=SENSITIVE,
+    )
     bind_password: str = Field(..., description="Password for bind DN", json_schema_extra=SECRET)
-    base_dn: str = Field(..., description="Base DN for the directory (e.g., 'dc=example,dc=com')")
-    use_starttls: Optional[bool] = Field(default=False, description="Use STARTTLS for connection")
+    base_dn: str = Field(
+        ...,
+        description="Base DN for the directory (e.g., 'dc=example,dc=com')",
+        json_schema_extra=SENSITIVE,
+    )
+    use_starttls: bool | None = Field(
+        default=False,
+        description="Upgrade an ldap:// connection to TLS before the bind; ignored for ldaps://",
+        json_schema_extra=SENSITIVE,
+    )
 
     # Directory structure
-    people_ou: str = Field(default="ou=People", description="OU for user entries")
-    groups_ou: str = Field(default="ou=Groups", description="OU for group entries")
+    people_ou: str = Field(
+        default="ou=People", description="OU for user entries", json_schema_extra=SENSITIVE
+    )
+    groups_ou: str = Field(
+        default="ou=Groups", description="OU for group entries", json_schema_extra=SENSITIVE
+    )
 
     # ID allocation ranges
-    uid_range_start: int = Field(default=10000, description="Start of UID allocation range")
-    uid_range_end: int = Field(default=65000, description="End of UID allocation range")
-    gid_range_start: int = Field(default=10000, description="Start of GID allocation range")
-    gid_range_end: int = Field(default=65000, description="End of GID allocation range")
+    uid_range_start: int = Field(
+        default=10000, description="Start of UID allocation range", json_schema_extra=SENSITIVE
+    )
+    uid_range_end: int = Field(
+        default=65000, description="End of UID allocation range", json_schema_extra=SENSITIVE
+    )
+    gid_range_start: int = Field(
+        default=10000, description="Start of GID allocation range", json_schema_extra=SENSITIVE
+    )
+    gid_range_end: int = Field(
+        default=65000, description="End of GID allocation range", json_schema_extra=SENSITIVE
+    )
 
     # User defaults
     default_login_shell: str = Field(
-        default="/bin/bash", description="Default login shell for users"
+        default="/bin/bash", description="Default login shell for users",
+        json_schema_extra=SENSITIVE,
     )
-    default_home_base: str = Field(default="/home", description="Base path for home directories")
+    default_home_base: str = Field(
+        default="/home", description="Base path for home directories", json_schema_extra=SENSITIVE
+    )
 
     # Identity authority
     account_source: AccountSource = Field(
@@ -259,6 +301,7 @@ class LdapSettingsSchema(PluginBackendSettingsSchema):
         "loginShell. 'ldap' (default) keeps the historical behaviour: the agent "
         "derives usernames and allocates ids from the ranges below. 'waldur' takes "
         "all five from the offering user and writes them into the directory.",
+        json_schema_extra=SENSITIVE,
     )
     on_missing_posix_ids: MissingPosixIdsPolicy = Field(
         default=MissingPosixIdsPolicy.ERROR,
@@ -269,38 +312,41 @@ class LdapSettingsSchema(PluginBackendSettingsSchema):
         default=PosixMismatchPolicy.REPORT,
         description="What to do when an existing entry's uidNumber/gidNumber "
         "disagree with Waldur's. Only consulted when account_source is 'waldur'.",
+        json_schema_extra=SENSITIVE,
     )
 
     # Username generation
-    username_format: Optional[UsernameFormat] = Field(
+    username_format: UsernameFormat | None = Field(
         default=UsernameFormat.FIRST_INITIAL_LASTNAME,
         description="Strategy for generating usernames from user profiles. "
         "Not permitted when account_source is 'waldur' - Waldur names the accounts.",
     )
-    waldur_username_attribute: Optional[str] = Field(
+    waldur_username_attribute: str | None = Field(
         default=None,
         description="LDAP attribute to store the Waldur username (e.g. a CUID) in, "
         "alongside the POSIX login name. Left unset, it is not written.",
     )
 
     # User lifecycle
-    remove_user_on_deactivate: Optional[bool] = Field(
+    remove_user_on_deactivate: bool | None = Field(
         default=None,
         description="Delete the directory entry once the person holds no live account "
         "on any of the provider's offerings that share it. Unset, this follows "
         "account_source: off under 'ldap' (the entry is kept, as it always was), on "
         "under 'waldur' (Waldur owns the identity and keeps the ids, so the entry "
         "is reproducible and a departed user must not keep a resolvable login).",
+        json_schema_extra=SENSITIVE,
     )
-    on_departure: Optional[DeparturePolicy] = Field(
+    on_departure: DeparturePolicy | None = Field(
         default=None,
         description="What to do with the entry once it is released: 'disable' parks it "
         "(no-login shell, shadowExpire=1, groups dropped, marker set; same DN and uid "
         "come back on return) or 'delete' removes it. Unset, this follows "
         "account_source: 'disable' under 'waldur', 'delete' under 'ldap' (the "
         "historical meaning of remove_user_on_deactivate there).",
+        json_schema_extra=SENSITIVE,
     )
-    generate_vpn_password: Optional[bool] = Field(
+    generate_vpn_password: bool | None = Field(
         default=False,
         description="Generate a random password for VPN access on user creation",
     )
@@ -313,34 +359,34 @@ class LdapSettingsSchema(PluginBackendSettingsSchema):
         "is written, so groups_ou is only needed for access_groups. Requires "
         "account_source 'waldur': without it there is no primary GID to write.",
     )
-    project_groups: Optional[ProjectGroupsConfig] = Field(
+    project_groups: ProjectGroupsConfig | None = Field(
         default=None,
         description="Write the service provider's project groups from Waldur",
     )
 
     # Access groups
-    access_groups: Optional[list[AccessGroupConfig]] = Field(
+    access_groups: list[AccessGroupConfig] | None = Field(
         default=None,
         description="LDAP groups to add new users to (e.g., VPN access, GPU access)",
     )
 
     # Welcome email
-    welcome_email: Optional[WelcomeEmailSchema] = Field(
+    welcome_email: WelcomeEmailSchema | None = Field(
         default=None,
         description="SMTP settings for sending a welcome email on account creation. "
         "Disabled when not configured.",
     )
 
     # Object classes
-    user_object_classes: Optional[list[str]] = Field(
+    user_object_classes: list[str] | None = Field(
         default=None,
         description="Object classes for user entries",
     )
-    user_group_object_classes: Optional[list[str]] = Field(
+    user_group_object_classes: list[str] | None = Field(
         default=None,
         description="Object classes for personal user groups",
     )
-    project_group_object_classes: Optional[list[str]] = Field(
+    project_group_object_classes: list[str] | None = Field(
         default=None,
         description="Object classes for project groups",
     )
@@ -392,28 +438,34 @@ class WelcomeEmailSchema(PluginBackendSettingsSchema):
     model_config = ConfigDict(extra="forbid")
 
     # SMTP connection
-    smtp_host: str = Field(..., description="SMTP server hostname")
-    smtp_port: int = Field(default=587, description="SMTP server port")
-    smtp_username: Optional[str] = Field(default=None, description="SMTP auth username")
-    smtp_password: Optional[str] = Field(
+    smtp_host: str = Field(..., description="SMTP server hostname", json_schema_extra=SENSITIVE)
+    smtp_port: int = Field(default=587, description="SMTP server port", json_schema_extra=SENSITIVE)
+    smtp_username: str | None = Field(default=None, description="SMTP auth username")
+    smtp_password: str | None = Field(
         default=None, description="SMTP auth password", json_schema_extra=SECRET
     )
-    use_tls: bool = Field(default=True, description="Use STARTTLS (port 587)")
-    use_ssl: bool = Field(default=False, description="Use implicit SSL (port 465)")
+    use_tls: bool = Field(
+        default=True, description="Use STARTTLS (port 587)", json_schema_extra=SENSITIVE
+    )
+    use_ssl: bool = Field(
+        default=False, description="Use implicit SSL (port 465)", json_schema_extra=SENSITIVE
+    )
     timeout: int = Field(default=30, description="SMTP connection timeout in seconds")
 
     # Sender
     from_address: str = Field(..., description="Sender email address")
-    from_name: Optional[str] = Field(default=None, description="Sender display name")
+    from_name: str | None = Field(default=None, description="Sender display name")
 
     # Email content
     subject: str = Field(
         default="Your new account has been created",
         description="Email subject line (supports Jinja2 template variables)",
+        json_schema_extra=SENSITIVE,
     )
     template_path: str = Field(
         ...,
         description="Path to Jinja2 email body template file (absolute or relative to CWD)",
+        json_schema_extra=SENSITIVE,
     )
 
 

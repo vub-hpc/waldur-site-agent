@@ -90,7 +90,7 @@ below for the specifics of each step.
    matrix](#agent-mode-method-matrix) for what each mode calls.
 
 6. **Opt into capability flags as needed.** `supports_decreasing_usage`,
-   `supports_async_orders`, `supports_user_homedirs`,
+   `supports_async_orders`, `supports_release_changes`, `supports_user_homedirs`,
    `supports_periodic_settings`, `handled_resource_states`, etc. — see
    [Capability flags and class attributes](#capability-flags-and-class-attributes).
    Leave them at their defaults unless your backend actually needs the
@@ -256,6 +256,13 @@ backend needs custom behavior.
 | `remote_waldur_base_urls` | Returns `[]` | Waldur-to-Waldur: return the target's base URL (see below) |
 | `expects_target_event_subscriptions` | Returns `False` | `True` if you override `setup_target_event_subscriptions` |
 
+`get_usage_report_for_period` serves both the reporting processor's past periods
+and `waldur_site_load_historical_usage`, which sets `self.historical_load = True`
+and `self.timezone` on the backend first. Return `{}` only when the backend has no
+usage for the period: the loader reads `{}` with `--reconcile-stale` as "no usage"
+and zeroes the period, so raise when the period cannot be measured. The processor
+logs an exception from a past period and skips that period.
+
 For `create_resource_with_id`, `recreate_missing_resource` and
 `remote_waldur_base_urls` see [Resource identifiers](#resource-identifiers) and
 [Error handling and ERRED](#error-handling-and-erred). `sync_resource_limits` backs
@@ -408,7 +415,7 @@ config via `username_management_backend`.
 | Method | Purpose |
 |---|---|
 | `generate_username(offering_user) -> str` | Create a new local username. Return `""` if generation is not supported. |
-| `get_username(offering_user) -> Optional[str]` | Look up the existing local username for the user, or `None`. |
+| `get_username(offering_user) -> str \| None` | Look up the existing local username for the user, or `None`. |
 
 `get_or_create_username` is provided by the base class and calls
 `get_username` first, then `generate_username` only if no username is
@@ -661,6 +668,44 @@ on a remote system and report progress via `pending_order_id`. See the
 class MyAsyncBackend(BaseBackend):
     supports_async_orders = True
 ```
+
+### `supports_release_changes: bool = False`
+
+Set to `True` for a backend that can put a resource on a given release of its
+offering (a Kubernetes version, an appliance build) and move it to another.
+Waldur holds a resource's release as the reserved option `release_version`:
+
+- the resource's options hold it, as `waldur_resource.options["release_version"]`:
+  the ordered release from the moment the create order is placed, and the
+  target of each release change once it is done. Read it from there in the
+  create and restore paths; a restore order's attributes are the ones the
+  resource was created with, so they may name a release it has since left;
+- a release change is an update order whose `new_options` hold only
+  `{"release_version": "<target>"}`. It reaches `update_resource_options`
+  (or `update_resource`, with `handles_update_orders`). Return `True` once
+  the resource runs the target release, and raise `BackendError` when the
+  move fails, so the order errs with your message and the resource keeps its
+  release.
+
+```python
+class MyReleasesBackend(BaseBackend):
+    supports_release_changes = True
+
+    def update_resource_options(self, waldur_resource, new_options):
+        if "release_version" in new_options:
+            self.client.upgrade(waldur_resource.backend_id, new_options["release_version"])
+            return True
+        return False
+```
+
+Set the flag on the class: the agent reads it without building the backend.
+The flag alone changes nothing: the provider also sets
+`release_changes_enabled: true` on the offering. Only then does the agent
+report the `release_changes` capability to Waldur, which lets the offering
+publish releases. A release order that reaches an agent without both, or a
+release change the backend does not act on (`update_resource_options`
+returns `False`), errs instead of completing, because Waldur would otherwise
+record a release the resource does not run.
 
 ### Resource API keys
 
@@ -1017,6 +1062,48 @@ The entry point name (e.g., `mycustom`) is what users put in
 `username_management_backend` in the config YAML. The four entry-point
 groups are independent — a single distribution may register some or all
 of them.
+
+### Nested settings models
+
+`scripts/generate_reference_docs.py --check` (run by `tests/test_reference_docs.py`)
+fails when a top-level field of your settings schema is not mentioned in the
+plugin README. It does not descend into a nested model: a
+`prometheus: PrometheusSettingsSchema | None` field is checked as the single
+name `prometheus`, and the nested model's own fields are invisible to it.
+Document those by hand in the plugin README, and give the nested model
+`model_config = ConfigDict(extra="forbid")` so a misspelt key is reported against
+the block that holds it rather than ignored. The k8s-ut-namespace plugin's
+`PrometheusSettingsSchema` and the keycloak-client's `KeycloakSettingsSchema` are
+examples.
+
+### Two names for one backend
+
+A plugin may register the same implementation under two entry-point names —
+for example a historical name kept for existing offerings and a
+deployment-neutral one for new ones. Register both names in
+`waldur_site_agent.backends` and both in `waldur_site_agent.backend_settings_schemas`,
+pointing at the same schema class. Validation groups the names an offering
+uses by schema class (`_check_against_schemas` in
+`waldur_site_agent/common/plugin_schemas.py`), so one class reached through two
+names is checked once and any warning is logged once, labelled with both names.
+
+Point the second name at a subclass that overrides `backend_type` and inherits
+everything else. Both names would work with the same class, but the backend
+would then identify itself the same way under either. A subclass changes two
+things: the raw processor class path the agent registers in Waldur (the
+backend's `module.ClassName`, see `OfferingBaseProcessor.register`), and
+`backend_type`, the name the core's `BaseBackend` log lines use for the
+backend. `backend_type` itself is not sent to Waldur. Anything Waldur derives
+from the reported class path takes only the plugin package
+(`waldur_site_agent_<name>` read as `<name>` with dashes), so Waldur's derived
+backend name is the same under both entry-point names — the package's. Keep
+that in mind if the old name is one Waldur treats specially. Both names also
+appear as separate backends in the plugin catalogue.
+
+Both names must appear in the **Processing backends** table in
+`docs/configuration.md`, or `tests/test_reference_docs.py` fails. The
+`k8s-ut-namespace` plugin (`k8s-namespace` and `k8s-ut-namespace`) is a worked
+example.
 
 ## Processor-plugin data flow
 

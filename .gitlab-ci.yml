@@ -94,16 +94,16 @@ Lint helm chart:
 # Unit tests
 #
 # Interpreter matrix: merge requests run only the supported floor and ceiling
-# (3.9, 3.13); the three interpreters in between run on main, tags and
-# scheduled pipelines via the "(3.10-3.12)" companion jobs. Suites are split into
+# (3.10, 3.13); the two interpreters in between run on main, tags and
+# scheduled pipelines via the "(3.11-3.12)" companion jobs. Suites are split into
 # three jobs -- core, slurm (the two long ones) and one job that loops over every
 # other plugin -- because the per-job overhead (runner prep + uv sync, ~30s) used
 # to exceed the pytest time of most plugin suites, and half a dozen plugins with
 # tests had no CI job at all.
 # ---------------------------------------------------------------------------
 
-.mr_python_versions: &mr_python_versions ["3.9", "3.13"]
-.extra_python_versions: &extra_python_versions ["3.10", "3.11", "3.12"]
+.mr_python_versions: &mr_python_versions ["3.10", "3.13"]
+.extra_python_versions: &extra_python_versions ["3.11", "3.12"]
 
 .Run tests base:
   stage: test
@@ -137,7 +137,7 @@ Lint helm chart:
         coverage_format: cobertura
         path: coverage.xml
 
-# Rules shared by the "(3.10-3.12)" companion jobs: on merge requests only when
+# Rules shared by the "(3.11-3.12)" companion jobs: on merge requests only when
 # the pipeline definition itself changes, so a CI edit that breaks them cannot
 # reach main unexercised.
 .full_matrix_rules: &full_matrix_rules
@@ -169,11 +169,16 @@ Run core tests:
         - waldur_site_agent/**/*
         # tests/test_plugin_catalogue.py checks every plugin's settings for unmarked secrets
         - plugins/*/waldur_site_agent_*/schemas.py
+        # tests/test_docs_config_examples.py loads every config example in the
+        # Markdown and the example files; a docs-only MR could otherwise break main
+        - "**/*.md"
+        - examples/**/*
+        - plugins/*/examples/**/*
         - pyproject.toml
         - uv.lock
         - .gitlab-ci.yml
 
-Run core tests (3.10-3.12):
+Run core tests (3.11-3.12):
   extends: .Core tests
   parallel:
     matrix:
@@ -202,7 +207,7 @@ Run slurm tests:
         - uv.lock
         - .gitlab-ci.yml
 
-Run slurm tests (3.10-3.12):
+Run slurm tests (3.11-3.12):
   extends: .Slurm tests
   parallel:
     matrix:
@@ -263,7 +268,7 @@ Run plugin tests:
         - uv.lock
         - .gitlab-ci.yml
 
-Run plugin tests (3.10-3.12):
+Run plugin tests (3.11-3.12):
   extends: .Plugin tests
   parallel:
     matrix:
@@ -351,10 +356,10 @@ Run linters:
   variables:
     PYTHON_VERSION: "3.13"
 
-Run mypy (3.9):
+Run mypy (3.10):
   extends: .Linters base
   variables:
-    PYTHON_VERSION: "3.9"
+    PYTHON_VERSION: "3.10"
     PREK_RUN_ARGS: mypy
 
 # E2E integration tests: boot a minimal Waldur stack (PostgreSQL + RabbitMQ +
@@ -550,6 +555,7 @@ Run mypy (3.9):
       $E2E_PYTEST --junitxml=e2e-report-rest.xml \
         plugins/slurm/tests/e2e/test_e2e_api_optimizations.py \
         plugins/slurm/tests/e2e/test_e2e_benchmark.py \
+        plugins/slurm/tests/e2e/test_e2e_config_from_waldur.py \
         plugins/slurm/tests/e2e/test_e2e_default_account_policy.py \
         plugins/slurm/tests/e2e/test_e2e_membership_stale.py \
         plugins/slurm/tests/e2e/test_e2e_order_reconciliation.py \
@@ -641,20 +647,43 @@ Run mypy (3.9):
       $E2E_PYTEST --junitxml=e2e-report-qos-matrix.xml \
         plugins/slurm/tests/e2e/test_e2e_qos_matrix.py
 
-# Lints the published opennode/waldur-site-agent:latest image from Docker Hub --
-# never the merge request's own content -- so there is nothing for it to verify
-# on an MR. It runs where the image can actually have changed.
+# Dockle lints an image from Docker Hub, never the merge request's own content,
+# so there is nothing for it to check on an MR. Each job lints the image its own
+# pipeline just pushed: :yolo on main, the version tag on a release tag. Linting
+# :latest instead would only re-check the last stable release, which only a
+# stable tag re-points.
+#
+# Scheduled pipelines build no image, so the YOLO job is optional there and
+# the schedule lints the :yolo from the last push to main.
 Lint docker image:
   extends: .Lint docker image template
-  needs: []
+  needs:
+    - job: "Publish multiarch waldur-site-agent docker image (YOLO)"
+      optional: true
   variables:
-    IMAGE: opennode/waldur-site-agent:latest
+    IMAGE: opennode/waldur-site-agent:yolo
+    # dockle's -af, for CIS-DI-0010, which fails on any file named settings.py.
+    # azure-core ships azure/core/settings.py (pulled in by the azure plugin);
+    # dockle matches the base name, so this accepts every settings.py.
+    DOCKLE_ACCEPT_FILES: settings.py
   rules:
     - if: '$SKIP_TESTS == "true" || $SKIP_TESTS == "yes"'
       when: never
     - if: '$CI_COMMIT_BRANCH == "main"'
-    - if: '$CI_COMMIT_TAG =~ /^\d+\.\d+\.\d+(-rc\.\d+)?$/'
     - if: '$CI_PIPELINE_SOURCE == "schedule"'
+
+Lint docker image (release):
+  extends: .Lint docker image template
+  stage: validate
+  needs:
+    - job: "Publish multiarch waldur-site-agent docker image with version"
+  variables:
+    IMAGE: opennode/waldur-site-agent:${CI_COMMIT_TAG}
+    DOCKLE_ACCEPT_FILES: settings.py  # see Lint docker image
+  rules:
+    - if: '$SKIP_TESTS == "true" || $SKIP_TESTS == "yes"'
+      when: never
+    - if: '$CI_COMMIT_TAG =~ /^\d+\.\d+\.\d+(-rc\.\d+)?$/'
 
 Lint dockerfile:
   extends: .Lint dockerfile template

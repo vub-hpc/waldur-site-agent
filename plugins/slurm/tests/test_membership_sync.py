@@ -3,7 +3,7 @@ import unittest
 import uuid
 from datetime import datetime, timezone
 from types import SimpleNamespace
-from typing import Any, Optional
+from typing import Any
 from unittest import mock
 
 import respx
@@ -26,7 +26,7 @@ from waldur_site_agent_slurm import backend
 
 from tests.fixtures import OFFERING, user_me_api_response
 from waldur_site_agent.backend.structures import BackendResourceInfo
-from waldur_site_agent.common import MARKETPLACE_SLURM_OFFERING_TYPE
+from waldur_site_agent.common import MARKETPLACE_SITE_AGENT_OFFERING_TYPE
 from waldur_site_agent.common.processors import OfferingMembershipProcessor
 
 
@@ -48,11 +48,11 @@ def _must_not_fetch_known_usernames() -> set[str]:
 
 def _grouping_processor(
     team: list,
-    backend_users: Optional[list[str]] = None,
+    backend_users: list[str] | None = None,
     *,
-    resource_backend: Optional[SimpleNamespace] = None,
+    resource_backend: SimpleNamespace | None = None,
     preserve_unmanaged: bool = False,
-    known_usernames: Optional[set[str]] = None,
+    known_usernames: set[str] | None = None,
     known_fetch_raises: bool = False,
     known_fetch_failed: bool = False,
 ) -> tuple[OfferingMembershipProcessor, SimpleNamespace, SimpleNamespace]:
@@ -140,7 +140,7 @@ class MembershipSyncTest(unittest.TestCase):
             name="test-alloc-01",
             backend_id="test-allocation-01",
             resource_uuid=uuid.uuid4(),
-            offering_type=MARKETPLACE_SLURM_OFFERING_TYPE,
+            offering_type=MARKETPLACE_SITE_AGENT_OFFERING_TYPE,
             downscaled=False,
             state=ResourceState.OK,
             created=datetime(2024, 1, 1, tzinfo=timezone.utc),
@@ -169,7 +169,7 @@ class MembershipSyncTest(unittest.TestCase):
             name=self.offering.name,
             created=datetime(2024, 1, 1, tzinfo=timezone.utc),
             state=OfferingState.ACTIVE,
-            type_=MARKETPLACE_SLURM_OFFERING_TYPE,
+            type_=MARKETPLACE_SITE_AGENT_OFFERING_TYPE,
             plugin_options=models.MergedPluginOptions(
                 latest_date_for_resource_termination=datetime(2024, 12, 31, tzinfo=timezone.utc),
                 storage_mode=StorageModeEnum.FIXED,
@@ -243,6 +243,7 @@ class MembershipSyncTest(unittest.TestCase):
             created=datetime.now(),
             modified=datetime.now(),
             error_message="",
+            error_traceback="",
             token=None,
             expires_at=None,
             project=self.waldur_resource.project_uuid,

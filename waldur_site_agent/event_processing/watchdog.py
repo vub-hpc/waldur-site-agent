@@ -15,6 +15,11 @@ tick never blocks for long, and reports unhealthy once something a restart could
 fix has stayed down longer than ``unhealthy_after`` seconds. The main loop then
 stops touching the heartbeat and the liveness probe restarts the agent.
 
+A consumer whose subscription the broker cancelled (queue deleted, or its home
+node went down) stays connected but receives nothing. It counts as down until a
+SUBSCRIBE is confirmed again; if the listener's own SUBSCRIBE went unconfirmed the
+watchdog sends it again (one frame: it never blocks the tick).
+
 Not counted towards liveness, only logged at ERROR, because a restart cannot fix
 them and would crash-loop every other offering of the agent:
 
@@ -27,7 +32,6 @@ them and would crash-loop every other offering of the agent:
 from __future__ import annotations
 
 from http import HTTPStatus
-from typing import Optional
 
 from waldur_api_client.errors import UnexpectedStatus
 
@@ -216,7 +220,7 @@ class StompWatchdog:
             logger.info("STOMP %s consumer set up for offering %s", role, offering.name)
 
     def _schedule_setup_retry(
-        self, key: object, now: float, delay: Optional[float] = None
+        self, key: object, now: float, delay: float | None = None
     ) -> None:
         if delay is None:
             delay = min(
@@ -238,6 +242,25 @@ class StompWatchdog:
             # Restart the worker if anything ended it, so the queue keeps draining.
             listener.ensure_worker()
             self._check_handler(listener, unified_queue.queue_name, key, down_since, now)
+
+        if (
+            listener is not None
+            and listener.subscription_cancelled()
+            and connection.is_connected()
+        ):
+            # Connected, but the broker cancelled the subscription: nothing arrives.
+            self._connected_ticks[key] = 0
+            down_since.setdefault(key, now)
+            if listener.reconnect_in_progress():
+                return
+            logger.warning(
+                "STOMP consumer for offering %s (queue %s) has no subscription, "
+                "subscribing again",
+                offering.name,
+                unified_queue.queue_name,
+            )
+            listener.resubscribe()
+            return
 
         if connection.is_connected():
             ticks = self._connected_ticks.get(key, 0) + 1
@@ -304,7 +327,7 @@ class StompWatchdog:
             )
 
     def _healthy(self, now: float) -> bool:
-        oldest: Optional[float] = min(self._down_since.values(), default=None)
+        oldest: float | None = min(self._down_since.values(), default=None)
         if oldest is None or now - oldest < self.unhealthy_after:
             return True
         logger.error(

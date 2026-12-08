@@ -13,7 +13,7 @@ import logging
 import re
 import time
 from collections.abc import Iterator
-from typing import ClassVar, Optional
+from typing import ClassVar
 
 from waldur_api_client.models.resource import Resource as WaldurResource
 
@@ -32,7 +32,18 @@ logger = logging.getLogger(__name__)
 # right-hand side of ``component_metrics``. ``token_cost`` is LiteLLM's own USD spend
 # (its ``spend`` field) -- already differentiated per model by the proxy's cost map --
 # for offerings that price upstream rather than applying a Waldur-side rate per token.
-USAGE_METRICS = ("input_tokens", "output_tokens", "token_cost")
+# ``cache_read_tokens`` and ``cache_write_tokens`` are the provider prompt-cache figures;
+# both are already counted in ``input_tokens``. ``uncached_input_tokens`` is the rest of
+# it, so the three split ``input_tokens`` for an offering that prices tokens in Waldur
+# and charges cached ones at their own rate.
+USAGE_METRICS = (
+    "input_tokens",
+    "output_tokens",
+    "uncached_input_tokens",
+    "cache_read_tokens",
+    "cache_write_tokens",
+    "token_cost",
+)
 
 # Component name -> metric, for offerings that name their components after these
 # metrics. The historical shape, and still the default.
@@ -43,7 +54,7 @@ USAGE_COMPONENTS = USAGE_METRICS
 _SLOT_SUFFIX = re.compile(r"-\d+$")
 
 
-def served_on_minted_key(alias: Optional[str]) -> bool:
+def served_on_minted_key(alias: str | None) -> bool:
     """Whether a usage row was served on a key this plugin minted, read off its alias.
 
     Every alias the plugin mints is ``<resource backend id>-<slot>``. A key with no slot
@@ -53,7 +64,71 @@ def served_on_minted_key(alias: Optional[str]) -> bool:
     return bool(alias) and _SLOT_SUFFIX.search(str(alias)) is not None
 
 
-def chat_spend_by_user(rows: list) -> dict:
+def shared_keys_setting(openwebui_settings: dict) -> frozenset | None:
+    """The Open WebUI shared keys an offering names, by alias or hash; ``None`` if unset.
+
+    ``openwebui.shared_keys`` lists the keys Open WebUI calls the proxy with. A per-person
+    usage row is chat, billed by the address on it, only when it was served on one of
+    them. Unset, chat is told from API usage by the alias shape alone
+    (``served_on_minted_key``), which bills a shared key named like a slot
+    (``openwebui-1``) as nobody's chat, and lets any other key that is not slot-shaped
+    bill a managed address through the ``X-OpenWebUI-User-Email`` header.
+    """
+    value = openwebui_settings.get("shared_keys")
+    if value is None:
+        return None
+    if isinstance(value, str):
+        value = [value]
+    return frozenset(str(item).strip() for item in value if str(item).strip())
+
+
+_SHARED_KEYS_WARNED: set = set()
+
+
+def warn_unset_shared_keys(openwebui_settings: dict) -> None:
+    """Log that chat attribution falls back to the alias shape, or is off, when it is.
+
+    Once per process and Open WebUI: the core builds a backend per event and per pass.
+    """
+    if not openwebui_settings:
+        return
+    shared_keys = shared_keys_setting(openwebui_settings)
+    warned = (str(openwebui_settings.get("api_url") or ""), shared_keys)
+    if warned in _SHARED_KEYS_WARNED:
+        return
+    _SHARED_KEYS_WARNED.add(warned)
+    if shared_keys is None:
+        logger.warning(
+            "openwebui.shared_keys is not set: chat usage is told from API usage by the "
+            "key alias shape alone, so a non-plugin key can bill a member's address. "
+            "List Open WebUI's shared key (alias or hash) there"
+        )
+    elif not shared_keys:
+        logger.warning("openwebui.shared_keys is empty: no chat usage is attributed")
+
+
+def served_on_shared_key(row: dict, shared_keys: frozenset) -> bool:
+    """Whether a per-person usage row was served on one of the offering's shared keys.
+
+    A row with no key on it (the proxy gave no per-key split) counts only when every key
+    the day served is a shared one: otherwise it may be API usage on any other key,
+    under whatever address the request's header named.
+    """
+    alias = row.get("key_alias")
+    key_hash = row.get("key_hash")
+    if alias or key_hash:
+        return alias in shared_keys or key_hash in shared_keys
+    day_aliases = row.get("day_key_aliases")
+    if not day_aliases:
+        return False
+    day_hashes = row.get("day_key_hashes") or [None] * len(day_aliases)
+    return all(
+        other in shared_keys or other_hash in shared_keys
+        for other, other_hash in zip(day_aliases, day_hashes, strict=True)
+    )
+
+
+def chat_spend_by_user(rows: list, shared_keys: frozenset | None = None) -> dict:
     """``{email: {day: spend}}`` of the chat in per-person usage rows.
 
     Per day, because the report bills each day to the resource that owned the address
@@ -64,11 +139,17 @@ def chat_spend_by_user(rows: list) -> dict:
     day a minted key was in use, or with no key breakdown to tell from: the usage report
     bills it as nobody's chat (``LiteLLMUsageReportingBackend._billed_by_alias``), and
     the address on it is whatever the request's header named.
+
+    With ``shared_keys`` (``shared_keys_setting``) only the rows served on one of them
+    count, whatever the alias shape of the others.
     """
     spend: dict = {}
     for row in rows:
         alias = row["key_alias"]
-        if alias:
+        if shared_keys is not None:
+            if not served_on_shared_key(row, shared_keys):
+                continue
+        elif alias:
             if served_on_minted_key(alias):
                 continue
         else:
@@ -128,7 +209,7 @@ class LiteLLMUsageReportingBackend(backends.BaseBackend):
         self.backend_type = "litellm-usage"
 
         # What this backend meters: component name -> the usage-row metric it is fed.
-        # The metrics are the three in ``USAGE_METRICS`` and nothing else; the component
+        # The metrics are the ones in ``USAGE_METRICS`` and nothing else; the component
         # names are the offering's own and are never interpreted here.
         #
         # A component named after a metric is metered without configuration.
@@ -164,7 +245,7 @@ class LiteLLMUsageReportingBackend(backends.BaseBackend):
         ttl = backend_settings.get("usage_cache_ttl")
         self._usage_cache_ttl = DEFAULT_USAGE_CACHE_TTL if ttl is None else float(ttl)
         self._rows_cache: dict = {}
-        self._user_map_cache: Optional[tuple] = None
+        self._user_map_cache: tuple | None = None
 
         if not backend_settings.get("api_url"):
             msg = "LiteLLM usage backend requires 'api_url' in backend_settings"
@@ -183,15 +264,19 @@ class LiteLLMUsageReportingBackend(backends.BaseBackend):
         # on a proxy whose master key is scoped to the spend API, one that fails.
         self.chat_enabled = bool(backend_settings.get("openwebui"))
         self.litellm_client = LiteLLMClient(backend_settings) if self.chat_enabled else None
+        openwebui_settings = dict(backend_settings.get("openwebui") or {})
+        # The keys whose per-person rows are chat; ``None`` falls back to the alias shape.
+        self.shared_keys = shared_keys_setting(openwebui_settings)
+        warn_unset_shared_keys(openwebui_settings)
 
     def _resolve_usage_metrics(self, backend_settings: dict) -> dict:
         """Pair each declared component with the usage-row metric that feeds it.
 
         A component named after a metric is metered without any configuration, which is
-        the historical shape and covers ``input_tokens``, ``output_tokens`` and
-        ``token_cost``. ``component_metrics`` *adds* to that rather than replacing it,
-        so an offering that bills upstream cost alongside its budget cap names only the
-        component the default cannot infer:
+        the historical shape and covers every name in ``USAGE_METRICS``.
+        ``component_metrics`` *adds* to that rather than replacing it, so an offering that
+        bills upstream cost alongside its budget cap names only the component the default
+        cannot infer:
 
             component_metrics:
               inference_cost: token_cost
@@ -241,6 +326,11 @@ class LiteLLMUsageReportingBackend(backends.BaseBackend):
         logger.info("Proxy URL: %s", self.usage_client.api_url)
         logger.info("Metered components: %s", self._usage_metrics)
         logger.info("Chat usage attribution: %s", "on" if self.chat_enabled else "off")
+        if self.chat_enabled:
+            logger.info(
+                "Open WebUI shared keys: %s",
+                sorted(self.shared_keys) if self.shared_keys is not None else "unset",
+            )
         return self.ping(raise_exception=False)
 
     def list_components(self) -> list:
@@ -259,7 +349,7 @@ class LiteLLMUsageReportingBackend(backends.BaseBackend):
         """
         return _SLOT_SUFFIX.sub("", key_alias)
 
-    def _is_minted(self, alias: Optional[str]) -> bool:
+    def _is_minted(self, alias: str | None) -> bool:
         """Whether a key alias is one this plugin minted, and so bills by alias.
 
         Read off the alias shape alone, because this backend never learns the
@@ -281,6 +371,10 @@ class LiteLLMUsageReportingBackend(backends.BaseBackend):
         usage, but only for such a day on such a proxy; counting it would let anyone
         holding a key bill their API calls to another member.
         """
+        if self.shared_keys is not None:
+            # Only rows served on Open WebUI's shared key are chat, whatever the alias
+            # shape of any other key.
+            return not served_on_shared_key(row, self.shared_keys)
         alias = row.get("key_alias")
         if alias:
             return self._is_minted(alias)
@@ -444,7 +538,7 @@ class LiteLLMUsageReportingBackend(backends.BaseBackend):
             yield owner, row
 
     @staticmethod
-    def _owner_of(periods: list, row: dict) -> Optional[str]:
+    def _owner_of(periods: list, row: dict) -> str | None:
         """The resource that owned the row's address on the row's day.
 
         A row with no day -- the proxy always sends one, so only a malformed response --
@@ -603,7 +697,7 @@ class LiteLLMUsageReportingBackend(backends.BaseBackend):
         resource_backend_ids: list,
         year: int,
         month: int,
-        waldur_resource: Optional[WaldurResource] = None,
+        waldur_resource: WaldurResource | None = None,
     ) -> dict:
         """Usage for a specific billing month (used by the historical-usage loader)."""
         del waldur_resource
@@ -630,7 +724,7 @@ class LiteLLMUsageReportingBackend(backends.BaseBackend):
 
     def pull_resource(
         self, waldur_resource: WaldurResource
-    ) -> Optional[structures.BackendResourceInfo]:
+    ) -> structures.BackendResourceInfo | None:
         """Build resource info from usage alone.
 
         Report-only: unlike the base implementation this does not call
@@ -651,8 +745,8 @@ class LiteLLMUsageReportingBackend(backends.BaseBackend):
             return None
 
     def _pull_backend_resource(
-        self, resource_backend_id: str, waldur_resource: Optional[WaldurResource] = None
-    ) -> Optional[structures.BackendResourceInfo]:
+        self, resource_backend_id: str, waldur_resource: WaldurResource | None = None
+    ) -> structures.BackendResourceInfo | None:
         """Return the resource's usage as a BackendResourceInfo (zeros if none yet)."""
         del waldur_resource
         logger.info("Pulling resource %s", resource_backend_id)
@@ -670,7 +764,7 @@ class LiteLLMUsageReportingBackend(backends.BaseBackend):
     # --- report-only: not implemented ------------------------------------------
 
     def _pre_create_resource(
-        self, waldur_resource: WaldurResource, user_context: Optional[dict] = None
+        self, waldur_resource: WaldurResource, user_context: dict | None = None
     ) -> None:
         raise NotImplementedError(_REPORT_ONLY)
 

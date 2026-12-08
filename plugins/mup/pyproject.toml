@@ -1,13 +1,13 @@
 [project]
 name = "waldur-site-agent-mup"
-version = "1.0.8rc12"
+version = "1.0.8rc19"
 description = "MUP plugin for Waldur Site Agent"
 readme = "README.md"
 authors = [{ name = "OpenNode Team", email = "info@opennodecloud.com" }]
-requires-python = ">=3.9.2, <4"
+requires-python = ">=3.10, <4"
 dependencies = [
     "pycountry>=23.12.0",
-    "waldur-site-agent>=1.0.8rc12",
+    "waldur-site-agent>=1.0.8rc19",
     "httpx>=0.25.0"
 ]
 
@@ -24,6 +24,9 @@ mup = "waldur_site_agent_mup.backend:MUPBackend"
 
 [project.entry-points."waldur_site_agent.backend_settings_schemas"]
 mup = "waldur_site_agent_mup.schemas:MUPBackendSettingsSchema"
+
+[tool.ruff]
+extend = "../../pyproject.toml"
 
 [tool.ruff.lint.extend-per-file-ignores]
 "tests/**/*.py" = [
